@@ -4311,10 +4311,13 @@ export default function App() {
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([action, count]) => `${formatAdminAction(action)}: ${count.toLocaleString()}`)
       .join(' · ') || 'No tracked activity';
+    const pdfOperationBreakdown = stats
+      ? Object.entries(stats.operation_breakdowns.pdf_operations).sort(([left], [right]) => left.localeCompare(right))
+      : [];
     const statCards = stats ? [
       { label: 'Total Users', value: stats.total_users, icon: Users },
       { label: 'Documents', value: stats.total_documents, detail: formatBreakdown(stats.operation_breakdowns.documents), icon: FileText },
-      { label: 'PDF Operations', value: stats.total_pdf_operations, detail: formatBreakdown(stats.operation_breakdowns.pdf_operations), icon: Combine },
+      { label: 'PDF Operations', value: stats.total_pdf_operations, icon: Combine },
       { label: 'Translations', value: stats.total_translations, detail: formatBreakdown(stats.operation_breakdowns.translations), icon: Languages },
       { label: 'AI Assistant Usage', value: stats.total_ai_usage, detail: formatBreakdown(stats.operation_breakdowns.ai_assistant_usage), icon: Sparkles },
     ] : [];
@@ -4356,7 +4359,14 @@ export default function App() {
               <div><small>{label}</small><b>{value.toLocaleString()}</b></div>
               <ChevronDown className="admin-stat-chevron" size={15} aria-hidden="true" />
             </summary>
-            {detail && <small className="admin-stat-breakdown">{detail}</small>}
+            <div className="admin-stat-breakdown">
+              {pdfOperationBreakdown.length ? pdfOperationBreakdown.map(([action, count]) => (
+                <div className="admin-stat-breakdown-item" key={action}>
+                  <span>{formatAdminAction(action)}</span>
+                  <b>{count.toLocaleString()}</b>
+                </div>
+              )) : <small>No tracked activity</small>}
+            </div>
           </details>
         ) : (
           <article className="admin-stat-card" key={label}>

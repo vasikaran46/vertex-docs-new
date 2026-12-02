@@ -592,7 +592,11 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .admin-stat-expandable summary::-webkit-details-marker { display: none; }
 .admin-stat-chevron { flex: 0 0 auto; color: var(--muted); transition: transform 150ms ease; }
 .admin-stat-expandable[open] .admin-stat-chevron { transform: rotate(180deg); }
-.admin-stat-breakdown { display: block; margin: 9px 0 0 45px; padding-top: 7px; border-top: 1px solid var(--border); }
+.admin-stat-breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 8px; max-height: 156px; overflow-y: auto; margin: 9px 0 0 45px; padding: 7px 3px 2px 0; border-top: 1px solid var(--border); }
+.admin-stat-breakdown-item { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 7px; background: var(--surface-soft); border-radius: 6px; font-size: 8px; line-height: 1.35; }
+.admin-stat-breakdown-item span { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.admin-stat-breakdown-item b { flex: 0 0 auto; color: var(--text); font-size: 9px; font-variant-numeric: tabular-nums; }
+.admin-stat-breakdown > small { grid-column: 1 / -1; }
 .admin-history-note { margin: 0 0 15px; color: var(--muted); font-size: 9px; line-height: 1.5; }
 .admin-panel { margin-top: 14px; }
 .admin-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 13px; }
@@ -1142,6 +1146,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   .admin-stat-expandable summary > span { width: 30px; height: 30px; }
   .admin-stat-card b { font-size: 14px; }
   .admin-stat-card small { font-size: 8px; }
+  .admin-stat-breakdown { grid-template-columns: 1fr; max-height: 180px; margin-left: 0; }
   .admin-access-state { align-items: flex-start; flex-wrap: wrap; }
   .admin-access-state > div { flex-basis: calc(100% - 45px); }
   .admin-access-state button { margin-left: 38px; }

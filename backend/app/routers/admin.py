@@ -17,16 +17,31 @@ router = APIRouter(
 
 
 def _activity_item(event: ActivityLog, email: str | None = None) -> dict:
+    metadata = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    duration_ms = metadata.get("duration_ms")
+    if type(duration_ms) is not int or duration_ms < 0:
+        duration_ms = None
     item = {
         "id": event.id,
         "user_id": event.user_id,
         "action": event.action,
         "entity_type": event.entity_type,
         "created_at": event.created_at.isoformat() if isinstance(event.created_at, datetime) else event.created_at,
+        "duration_ms": duration_ms,
     }
     if email is not None:
         item["user_email"] = email
     return item
+
+
+def _activity_breakdown(db: Session, prefix: str) -> dict[str, int]:
+    rows = (
+        db.query(ActivityLog.action, func.count(ActivityLog.id))
+        .filter(ActivityLog.action.startswith(prefix))
+        .group_by(ActivityLog.action)
+        .all()
+    )
+    return {action: count for action, count in rows}
 
 
 @router.get("/stats")
@@ -40,6 +55,12 @@ def stats(db: Session = Depends(get_db)):
         "total_pdf_operations": pdf_operations,
         "total_translations": translations,
         "total_ai_usage": assistant_usage,
+        "operation_breakdowns": {
+            "documents": _activity_breakdown(db, "document."),
+            "pdf_operations": _activity_breakdown(db, "pdf."),
+            "translations": _activity_breakdown(db, "translation."),
+            "ai_assistant_usage": _activity_breakdown(db, "assistant."),
+        },
         "historical_activity_limited": True,
         "historical_activity_note": "PDF, translation, and AI totals include tracked activity only since activity logging was enabled.",
     }

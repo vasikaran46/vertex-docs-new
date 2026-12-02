@@ -172,7 +172,34 @@ class ActivityLoggingTests(ApiTestCase):
             files={"file": ("test.pdf", output.getvalue(), "application/pdf")},
         )
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertIn("pdf.info", self.activity_actions(user_id))
+        blank = self.client.post(
+            "/api/pdf/blank",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"pages": "1"},
+        )
+        self.assertEqual(blank.status_code, 200, blank.text)
+        inserted = self.client.post(
+            "/api/pdf/insert-blank",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"position": "2"},
+            files={"file": ("test.pdf", output.getvalue(), "application/pdf")},
+        )
+        self.assertEqual(inserted.status_code, 200, inserted.text)
+        actions = self.activity_actions(user_id)
+        self.assertTrue({"pdf.info", "pdf.blank", "pdf.insert_blank"}.issubset(actions))
+        with SessionLocal() as session:
+            events = (
+                session.query(ActivityLog)
+                .filter(ActivityLog.user_id == user_id, ActivityLog.action.in_(
+                    {"pdf.info", "pdf.blank", "pdf.insert_blank"}
+                ))
+                .all()
+            )
+        self.assertEqual(len(events), 3)
+        for event in events:
+            duration_ms = event.metadata_json.get("duration_ms")
+            self.assertIs(type(duration_ms), int)
+            self.assertGreaterEqual(duration_ms, 0)
 
     def test_translation_and_ai_chat_routes_are_logged(self):
         _, token = self.create_account()

@@ -7,6 +7,7 @@ import posixpath
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 import xml.etree.ElementTree as ElementTree
 from html.parser import HTMLParser
@@ -37,30 +38,42 @@ from ..ocr_service import ocr_document, ocr_status
 router=APIRouter(prefix="/api/pdf",tags=["PDF"])
 logger=logging.getLogger(__name__)
 
-def _log_pdf(u, action:str, metadata:dict|None=None, entity_id:int|None=None, file_name:str|None=None):
-    record_activity(u.id,f"pdf.{action}","pdf_operation",entity_id,metadata,file_name=file_name)
+def _log_pdf(
+    u,
+    action: str,
+    metadata: dict | None = None,
+    entity_id: int | None = None,
+    file_name: str | None = None,
+    *,
+    started_at: float,
+):
+    activity_metadata = {**(metadata or {}), "duration_ms": int((time.perf_counter() - started_at) * 1000)}
+    record_activity(u.id,f"pdf.{action}","pdf_operation",entity_id,activity_metadata,file_name=file_name)
 
 def reader(data):
     try:return PdfReader(io.BytesIO(data))
     except Exception as e:raise HTTPException(400,f"Invalid PDF: {e}")
 @router.post("/info")
 async def info(file:UploadFile=File(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     r=reader(await file.read())
     page_count=len(r.pages)
     result={"pages":page_count,"metadata":{str(k):str(v) for k,v in (r.metadata or {}).items()}}
-    _log_pdf(u,"info",{"page_count":page_count},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"info",{"page_count":page_count},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return result
 @router.post("/merge")
 async def merge(files:list[UploadFile]=File(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     if len(files)<2:raise HTTPException(400,"Upload at least two PDFs")
     w=PdfWriter()
     for f in files:
         for p in reader(await f.read()).pages:w.add_page(p)
     b=io.BytesIO();w.write(b);b.seek(0)
-    _log_pdf(u,"merge",{"input_file_count":len(files),"output_page_count":len(w.pages)})
+    _log_pdf(u,"merge",{"input_file_count":len(files),"output_page_count":len(w.pages)},started_at=started_at)
     return StreamingResponse(b,media_type="application/pdf",headers={"Content-Disposition":'attachment; filename="vertex-merged.pdf"'})
 @router.post("/split")
 async def split(file:UploadFile=File(...),pages:str=Form(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     r=reader(await file.read());w=PdfWriter()
     try:
         for item in pages.split(","):
@@ -69,15 +82,16 @@ async def split(file:UploadFile=File(...),pages:str=Form(...),u=Depends(current_
             w.add_page(r.pages[i])
     except ValueError:raise HTTPException(400,"Use valid comma-separated page numbers, starting at 1")
     b=io.BytesIO();w.write(b);b.seek(0)
-    _log_pdf(u,"split",{"output_page_count":len(w.pages)})
+    _log_pdf(u,"split",{"output_page_count":len(w.pages)},started_at=started_at)
     return StreamingResponse(b,media_type="application/pdf",headers={"Content-Disposition":'attachment; filename="vertex-pages.pdf"'})
 @router.post("/rotate")
 async def rotate(file:UploadFile=File(...),degrees:int=Form(90),u=Depends(current_user)):
+    started_at = time.perf_counter()
     if degrees not in (90,180,270):raise HTTPException(400,"Degrees must be 90, 180 or 270")
     r=reader(await file.read());w=PdfWriter()
     for p in r.pages:p.rotate(degrees);w.add_page(p)
     b=io.BytesIO();w.write(b);b.seek(0)
-    _log_pdf(u,"rotate",{"page_count":len(r.pages),"rotation_degrees":degrees},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"rotate",{"page_count":len(r.pages),"rotation_degrees":degrees},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return StreamingResponse(b,media_type="application/pdf",headers={"Content-Disposition":'attachment; filename="vertex-rotated.pdf"'})
 
 def pages_to_writer(data:bytes,pages:str,exclude:bool=False):
@@ -105,16 +119,18 @@ def pdf_response(writer:PdfWriter,filename:str):
 
 @router.post("/remove-pages")
 async def remove_pages(file:UploadFile=File(...),pages:str=Form(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     writer=pages_to_writer(await file.read(),pages,exclude=True)
     response=pdf_response(writer,"vertex-pages-removed.pdf")
-    _log_pdf(u,"remove_pages",{"output_page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"remove_pages",{"output_page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return response
 
 @router.post("/extract-pages")
 async def extract_pages(file:UploadFile=File(...),pages:str=Form(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     writer=pages_to_writer(await file.read(),pages)
     response=pdf_response(writer,"vertex-pages-extracted.pdf")
-    _log_pdf(u,"extract_pages",{"output_page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"extract_pages",{"output_page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return response
 
 @router.post("/organize")
@@ -124,6 +140,7 @@ async def organize_pdf(
     rotations: str = Form(""),
     u=Depends(current_user),
 ):
+    started_at = time.perf_counter()
     data = await file.read(50 * 1024 * 1024 + 1)
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(413, "Files must be 50 MB or smaller")
@@ -155,21 +172,23 @@ async def organize_pdf(
             page.rotate(degrees)
         writer.add_page(page)
     response=pdf_response(writer, "vertex-organized.pdf")
-    _log_pdf(u,"organize",{"output_page_count":len(order),"rotated_page_count":len(rotation_map)})
+    _log_pdf(u,"organize",{"output_page_count":len(order),"rotated_page_count":len(rotation_map)},started_at=started_at)
     return response
 
 @router.post("/protect")
 async def protect(file:UploadFile=File(...),password:str=Form(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     if len(password)<1 or len(password)>128:
         raise HTTPException(400,"Password must contain 1 to 128 characters")
     writer=PdfWriter(clone_from=io.BytesIO(await file.read()))
     writer.encrypt(password)
     response=pdf_response(writer,"vertex-protected.pdf")
-    _log_pdf(u,"protect",{"page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"protect",{"page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return response
 
 @router.post("/unlock")
 async def unlock(file:UploadFile=File(...),password:str=Form(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     source=reader(await file.read())
     if source.is_encrypted:
         try:
@@ -182,14 +201,15 @@ async def unlock(file:UploadFile=File(...),password:str=Form(...),u=Depends(curr
     for page in source.pages:
         writer.add_page(page)
     response=pdf_response(writer,"vertex-unlocked.pdf")
-    _log_pdf(u,"unlock",{"page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"unlock",{"page_count":len(writer.pages)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return response
 
 @router.post("/text")
 async def extract_text(file:UploadFile=File(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     source=reader(await file.read())
     result={"text":"\n\n".join(page.extract_text() or "" for page in source.pages)}
-    _log_pdf(u,"text_extract",{"page_count":len(source.pages)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"text_extract",{"page_count":len(source.pages)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return result
 
 def _optimized_pdf(data: bytes, dpi_threshold: int, dpi_target: int, quality: int) -> bytes:
@@ -233,6 +253,7 @@ async def compress(
     rasterize_if_needed: bool = Form(False),
     u=Depends(current_user),
 ):
+    started_at = time.perf_counter()
     data = await file.read(50 * 1024 * 1024 + 1)
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(413, "Files must be 50 MB or smaller")
@@ -299,7 +320,7 @@ async def compress(
     }
     if target_size_bytes is not None:
         headers["X-Compression-Target-Bytes"] = str(target_size_bytes)
-    _log_pdf(u,"compress",{"compression_mode":mode,"input_size_bytes":len(data),"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"compress",{"compression_mode":mode,"input_size_bytes":len(data),"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return StreamingResponse(
         io.BytesIO(output),
         media_type="application/pdf",
@@ -308,6 +329,7 @@ async def compress(
 
 @router.post("/preview")
 async def preview_page(file:UploadFile=File(...),page:int=Form(1),u=Depends(current_user)):
+    started_at = time.perf_counter()
     data=await file.read(50*1024*1024+1)
     if len(data)>50*1024*1024:
         raise HTTPException(413,"Files must be 50 MB or smaller")
@@ -321,7 +343,7 @@ async def preview_page(file:UploadFile=File(...),page:int=Form(1),u=Depends(curr
         result={"page_number":page,"page_count":document.page_count,"width":pixmap.width,"height":pixmap.height,"image_data":image_data}
         page_count=document.page_count
         document.close()
-        _log_pdf(u,"preview",{"page_number":page,"page_count":page_count},file_name=(file.filename if hasattr(file,'filename') else None))
+        _log_pdf(u,"preview",{"page_number":page,"page_count":page_count},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
         return result
     except HTTPException:
         raise
@@ -333,6 +355,7 @@ PAGE_SIZES={"A4":(595.28,841.89),"Letter":(612.0,792.0)}
 @router.post("/blank")
 async def blank_pdf(pages:int=Form(1),page_size:str=Form("A4"),u=Depends(current_user)):
     """Create a new blank PDF (used by PDF Studio's New Blank Document)."""
+    started_at = time.perf_counter()
     if pages<1 or pages>200:
         raise HTTPException(400,"Choose between 1 and 200 pages")
     if page_size not in PAGE_SIZES:
@@ -343,7 +366,7 @@ async def blank_pdf(pages:int=Form(1),page_size:str=Form("A4"),u=Depends(current
         document.new_page(width=width,height=height)
     output=document.tobytes(garbage=4,deflate=True)
     document.close()
-    _log_pdf(u,"blank",{"page_count":pages,"output_size_bytes":len(output)})
+    _log_pdf(u,"blank",{"page_count":pages,"output_size_bytes":len(output)},started_at=started_at)
     return StreamingResponse(io.BytesIO(output),media_type="application/pdf",headers={"Content-Disposition":'attachment; filename="vertex-blank.pdf"'})
 
 @router.post("/insert-blank")
@@ -358,6 +381,7 @@ async def insert_blank_page(
     ``position`` may be 1..page_count+1 (page_count+1 appends at the end). The new page copies the size
     of the page it is inserted next to, so it matches the rest of the document.
     """
+    started_at = time.perf_counter()
     if count<1 or count>50:
         raise HTTPException(400,"You can add between 1 and 50 pages at a time")
     data=await file.read(50*1024*1024+1)
@@ -383,7 +407,7 @@ async def insert_blank_page(
         raise HTTPException(400,"The page could not be added to this PDF") from error
     finally:
         document.close()
-    _log_pdf(u,"insert_blank",{"page_number":position,"page_count":new_total,"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"insert_blank",{"page_number":position,"page_count":new_total,"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return StreamingResponse(io.BytesIO(output),media_type="application/pdf",headers={"Content-Disposition":'attachment; filename="vertex-edited.pdf"',"X-Page-Count":str(new_total)})
 
 @router.post("/annotate")
@@ -393,6 +417,7 @@ async def annotate_page(
     overlay_data:str=Form(...),
     u=Depends(current_user),
 ):
+    started_at = time.perf_counter()
     if len(overlay_data)>8_000_000:
         raise HTTPException(413,"The page annotations are too large")
     try:
@@ -419,7 +444,7 @@ async def annotate_page(
         raise
     except Exception as error:
         raise HTTPException(400,"The annotations could not be applied to this PDF") from error
-    _log_pdf(u,"annotate",{"page_number":page,"page_count":page_count,"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"annotate",{"page_number":page,"page_count":page_count,"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return StreamingResponse(io.BytesIO(output),media_type="application/pdf",headers={"Content-Disposition":'attachment; filename="vertex-edited.pdf"'})
 
 def editor_image(image_data:str|None):
@@ -442,6 +467,7 @@ def editor_image(image_data:str|None):
 
 @router.post("/editor-export")
 def export_editor(x:EditorExportIn,u=Depends(current_user)):
+    started_at = time.perf_counter()
     image=editor_image(x.image_data)
     drawing=editor_image(x.drawing_data)
     page_preview=editor_image(x.page_preview_data)
@@ -449,7 +475,7 @@ def export_editor(x:EditorExportIn,u=Depends(current_user)):
         if image or drawing:
             raise HTTPException(400,"Plain text cannot include images or marks. Choose PDF or DOCX to keep them.")
         data=x.content.encode("utf-8")
-        _log_pdf(u,"editor_export",{"output_format":"txt","page_size":x.page_size,"output_size_bytes":len(data)})
+        _log_pdf(u,"editor_export",{"output_format":"txt","page_size":x.page_size,"output_size_bytes":len(data)},started_at=started_at)
         return StreamingResponse(
             io.BytesIO(data),
             media_type="text/plain; charset=utf-8",
@@ -468,7 +494,7 @@ def export_editor(x:EditorExportIn,u=Depends(current_user)):
         output=io.BytesIO()
         document.save(output)
         output.seek(0)
-        _log_pdf(u,"editor_export",{"output_format":"docx","page_size":x.page_size,"output_size_bytes":output.getbuffer().nbytes})
+        _log_pdf(u,"editor_export",{"output_format":"docx","page_size":x.page_size,"output_size_bytes":output.getbuffer().nbytes},started_at=started_at)
         return StreamingResponse(
             output,
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -483,7 +509,7 @@ def export_editor(x:EditorExportIn,u=Depends(current_user)):
         document.showPage()
         document.save()
         output.seek(0)
-        _log_pdf(u,"editor_export",{"output_format":"pdf","page_size":x.page_size,"output_size_bytes":output.getbuffer().nbytes})
+        _log_pdf(u,"editor_export",{"output_format":"pdf","page_size":x.page_size,"output_size_bytes":output.getbuffer().nbytes},started_at=started_at)
         return StreamingResponse(output,media_type="application/pdf",headers={"Content-Disposition":'attachment; filename="vertex-document.pdf"'})
     margin=18*mm
     output=io.BytesIO()
@@ -520,7 +546,7 @@ def export_editor(x:EditorExportIn,u=Depends(current_user)):
             "This PDF font cannot render one or more characters. Export as DOCX or TXT to preserve all languages.",
         ) from error
     output.seek(0)
-    _log_pdf(u,"editor_export",{"output_format":"pdf","page_size":x.page_size,"output_size_bytes":output.getbuffer().nbytes})
+    _log_pdf(u,"editor_export",{"output_format":"pdf","page_size":x.page_size,"output_size_bytes":output.getbuffer().nbytes},started_at=started_at)
     return StreamingResponse(
         output,
         media_type="application/pdf",
@@ -529,11 +555,12 @@ def export_editor(x:EditorExportIn,u=Depends(current_user)):
 
 @router.post("/convert")
 async def convert_file(file:UploadFile=File(...),output_format:str=Form(...),u=Depends(current_user)):
+    started_at = time.perf_counter()
     content=await file.read(50*1024*1024+1)
     if len(content)>50*1024*1024:
         raise HTTPException(413,"Files must be 50 MB or smaller")
     output,media_type,filename=convert_document(content,file.filename or "document",output_format)
-    _log_pdf(u,"convert",{"output_format":output_format,"input_size_bytes":len(content),"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None))
+    _log_pdf(u,"convert",{"output_format":output_format,"input_size_bytes":len(content),"output_size_bytes":len(output)},file_name=(file.filename if hasattr(file,'filename') else None),started_at=started_at)
     return StreamingResponse(
         io.BytesIO(output),
         media_type=media_type,
@@ -546,6 +573,7 @@ async def scan_to_pdf(
     rotations: str = Form(""),
     u=Depends(current_user),
 ):
+    started_at = time.perf_counter()
     if not files or len(files) > 30:
         raise HTTPException(400, "Choose between 1 and 30 scan images.")
     try:
@@ -574,7 +602,7 @@ async def scan_to_pdf(
     writer.write(output)
     if output.tell() > 100 * 1024 * 1024:
         raise HTTPException(413, "The scanned PDF exceeds the 100 MB output limit.")
-    _log_pdf(u,"scan",{"input_file_count":len(files),"output_page_count":len(writer.pages),"output_size_bytes":output.tell()})
+    _log_pdf(u,"scan",{"input_file_count":len(files),"output_page_count":len(writer.pages),"output_size_bytes":output.tell()},started_at=started_at)
     output.seek(0)
     return StreamingResponse(
         output,
@@ -590,6 +618,7 @@ async def apply_pdf_tool(
     options: str = Form("{}"),
     u=Depends(current_user),
 ):
+    started_at = time.perf_counter()
     content = await file.read(50 * 1024 * 1024 + 1)
     if len(content) > 50 * 1024 * 1024:
         raise HTTPException(413, "Files must be 50 MB or smaller")
@@ -602,10 +631,10 @@ async def apply_pdf_tool(
     result = process_pdf_tool(tool, content, additional_files, parse_options(options))
     input_file_count=1+len(additional_files)
     if isinstance(result, dict):
-        _log_pdf(u,"tool",{"tool":tool,"input_file_count":input_file_count},file_name=file.filename)
+        _log_pdf(u,"tool",{"tool":tool,"input_file_count":input_file_count},file_name=file.filename,started_at=started_at)
         return result
     content, media_type, filename = result
-    _log_pdf(u,"tool",{"tool":tool,"input_file_count":input_file_count,"output_size_bytes":len(content)},file_name=file.filename)
+    _log_pdf(u,"tool",{"tool":tool,"input_file_count":input_file_count,"output_size_bytes":len(content)},file_name=file.filename,started_at=started_at)
     return StreamingResponse(
         io.BytesIO(content),
         media_type=media_type,
@@ -620,9 +649,10 @@ def ocr_engine_status(u=Depends(current_user)):
 
 @router.post("/ocr")
 async def ocr_pdf(file:UploadFile=File(...),language:str=Form(""),u=Depends(current_user)):
+    started_at = time.perf_counter()
     content=await file.read(50*1024*1024+1)
     if len(content)>50*1024*1024:
         raise HTTPException(413,"Files must be 50 MB or smaller")
     result=ocr_document(content,file.filename or "document",language or None)
-    _log_pdf(u,"tool",{"tool":"ocr-pdf","page_count":result["page_count"]},file_name=file.filename)
+    _log_pdf(u,"tool",{"tool":"ocr-pdf","page_count":result["page_count"]},file_name=file.filename,started_at=started_at)
     return result

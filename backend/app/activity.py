@@ -17,7 +17,7 @@ _ALLOWED_ACTIONS = {
     "document.upload", "document.delete",
     "pdf.info", "pdf.merge", "pdf.split", "pdf.rotate", "pdf.remove_pages",
     "pdf.extract_pages", "pdf.organize", "pdf.protect", "pdf.unlock",
-    "pdf.text_extract", "pdf.compress", "pdf.preview", "pdf.annotate",
+    "pdf.text_extract", "pdf.compress", "pdf.preview", "pdf.blank", "pdf.insert_blank", "pdf.annotate",
     "pdf.editor_export", "pdf.convert", "pdf.scan", "pdf.tool",
     "translation.text", "translation.file", "translation.document",
     "assistant.message", "assistant.conversion", "assistant.summarize", "assistant.humanize",
@@ -33,7 +33,7 @@ _INTEGER_FIELDS = {
     "file_size_bytes", "input_size_bytes", "output_size_bytes", "target_size_bytes",
     "file_count", "input_file_count", "attachment_count", "tool_count",
     "page_count", "output_page_count", "selected_page_count", "page_number", "rotation_degrees",
-    "rotated_page_count", "question_count",
+    "rotated_page_count", "question_count", "duration_ms",
 }
 _FORMAT_FIELDS = {"output_format"}
 _LANGUAGE_FIELDS = {"language", "source_language", "target_language"}

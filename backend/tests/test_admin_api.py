@@ -74,6 +74,7 @@ class AdminApiTests(ApiTestCase):
 
         self.add_event(user_id, "pdf.info")
         self.add_event(user_id, "pdf.merge")
+        self.add_event(user_id, "document.upload")
         self.add_event(user_id, "translation.text")
         self.add_event(user_id, "assistant.message")
         self.add_event(user_id, "assistant.summarize")
@@ -88,16 +89,27 @@ class AdminApiTests(ApiTestCase):
                 "total_pdf_operations": 2,
                 "total_translations": 1,
                 "total_ai_usage": 2,
+                "operation_breakdowns": {
+                    "documents": {"document.upload": 1},
+                    "pdf_operations": {"pdf.info": 1, "pdf.merge": 1},
+                    "translations": {"translation.text": 1},
+                    "ai_assistant_usage": {"assistant.message": 1, "assistant.summarize": 1},
+                },
                 "historical_activity_limited": True,
                 "historical_activity_note": "PDF, translation, and AI totals include tracked activity only since activity logging was enabled.",
             },
         )
 
-    def test_activity_is_paginated_newest_first_and_omits_metadata(self):
+    def test_activity_is_paginated_newest_first_and_exposes_only_duration_metadata(self):
         user_id, token = self.admin_account()
         base_time = datetime.utcnow()
         self.add_event(user_id, "pdf.info", base_time, {"prompt": "private content"})
-        newest_id = self.add_event(user_id, "translation.text", base_time + timedelta(seconds=1), {"secret": "private-token"})
+        newest_id = self.add_event(
+            user_id,
+            "translation.text",
+            base_time + timedelta(seconds=1),
+            {"duration_ms": 125, "secret": "private-token"},
+        )
         headers = self.auth(token)
 
         page_one = self.client.get("/api/admin/activity?limit=1&offset=0", headers=headers)
@@ -109,9 +121,14 @@ class AdminApiTests(ApiTestCase):
         self.assertEqual(body["items"][0]["id"], newest_id)
         self.assertEqual(body["items"][0]["user_id"], user_id)
         self.assertIn("user_email", body["items"][0])
-        self.assertEqual(set(body["items"][0]), {"id", "user_id", "user_email", "action", "entity_type", "created_at"})
+        self.assertEqual(
+            set(body["items"][0]),
+            {"id", "user_id", "user_email", "action", "entity_type", "created_at", "duration_ms"},
+        )
+        self.assertEqual(body["items"][0]["duration_ms"], 125)
         self.assertEqual(body["items"][0]["action"], "translation.text")
         self.assertEqual(page_two.json()["items"][0]["action"], "pdf.info")
+        self.assertIsNone(page_two.json()["items"][0]["duration_ms"])
         self.assertNotIn("private content", page_one.text)
         self.assertNotIn("private-token", page_one.text)
 

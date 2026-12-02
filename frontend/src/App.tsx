@@ -88,6 +88,12 @@ type AdminStats = {
   total_pdf_operations: number;
   total_translations: number;
   total_ai_usage: number;
+  operation_breakdowns: {
+    documents: Record<string, number>;
+    pdf_operations: Record<string, number>;
+    translations: Record<string, number>;
+    ai_assistant_usage: Record<string, number>;
+  };
   historical_activity_limited: boolean;
   historical_activity_note: string;
 };
@@ -98,6 +104,7 @@ type AdminActivity = {
   action: string;
   entity_type: string;
   created_at: string;
+  duration_ms: number | null;
 };
 type AdminUser = { id: number; email: string };
 type AdminPage<T> = { items: T[]; limit: number; offset: number; total: number; user_id?: number };
@@ -370,6 +377,57 @@ function formatAdminTimestamp(value: string) {
     minute: '2-digit',
     hour12: true,
   }).format(date);
+}
+
+const ADMIN_ACTION_LABELS: Record<string, string> = {
+  'auth.signup': 'Account created',
+  'auth.login': 'Signed in',
+  'document.upload': 'Document uploaded',
+  'document.delete': 'Document deleted',
+  'document.share': 'Document shared',
+  'document.edit': 'Document edited',
+  'document.annotate': 'Document annotated',
+  'pdf.info': 'PDF information',
+  'pdf.merge': 'PDFs merged',
+  'pdf.split': 'PDF split',
+  'pdf.rotate': 'PDF rotated',
+  'pdf.remove_pages': 'PDF pages removed',
+  'pdf.extract_pages': 'PDF pages extracted',
+  'pdf.organize': 'PDF pages organized',
+  'pdf.protect': 'PDF protected',
+  'pdf.unlock': 'PDF unlocked',
+  'pdf.text_extract': 'PDF text extracted',
+  'pdf.compress': 'PDF compressed',
+  'pdf.preview': 'PDF preview',
+  'pdf.blank': 'Blank PDF created',
+  'pdf.insert_blank': 'PDF blank page inserted',
+  'pdf.annotate': 'PDF annotated',
+  'pdf.editor_export': 'Document exported',
+  'pdf.convert': 'PDF converted',
+  'pdf.scan': 'Scanned PDF created',
+  'pdf.tool': 'PDF tool used',
+  'translation.text': 'Text translated',
+  'translation.file': 'File translated',
+  'translation.document': 'Document translated',
+  'assistant.message': 'AI assistant message',
+  'assistant.conversion': 'AI conversion',
+  'assistant.summarize': 'AI summary',
+  'assistant.humanize': 'Text humanized',
+  'assistant.document_chat': 'AI document chat',
+  'assistant.question_generation': 'Questions generated',
+  'assistant.document_conversion': 'AI document conversion',
+  'signature.requested': 'Signature requested',
+  'signature.signed': 'Document signed',
+};
+
+function formatAdminAction(action: string) {
+  return ADMIN_ACTION_LABELS[action]
+    ?? action.split(/[._]/).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+}
+
+function formatAdminDuration(durationMs: number | null | undefined) {
+  if (durationMs == null) return 'Not recorded';
+  return durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(2)} s`;
 }
 
 function readImageData(file: File) {
@@ -4249,12 +4307,16 @@ export default function App() {
     }
 
     const stats = adminStats;
+    const formatBreakdown = (counts: Record<string, number>) => Object.entries(counts)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([action, count]) => `${formatAdminAction(action)}: ${count.toLocaleString()}`)
+      .join(' · ') || 'No tracked activity';
     const statCards = stats ? [
       { label: 'Total Users', value: stats.total_users, icon: Users },
-      { label: 'Documents', value: stats.total_documents, icon: FileText },
-      { label: 'PDF Operations', value: stats.total_pdf_operations, icon: Combine },
-      { label: 'Translations', value: stats.total_translations, icon: Languages },
-      { label: 'AI Assistant Usage', value: stats.total_ai_usage, icon: Sparkles },
+      { label: 'Documents', value: stats.total_documents, detail: formatBreakdown(stats.operation_breakdowns.documents), icon: FileText },
+      { label: 'PDF Operations', value: stats.total_pdf_operations, detail: formatBreakdown(stats.operation_breakdowns.pdf_operations), icon: Combine },
+      { label: 'Translations', value: stats.total_translations, detail: formatBreakdown(stats.operation_breakdowns.translations), icon: Languages },
+      { label: 'AI Assistant Usage', value: stats.total_ai_usage, detail: formatBreakdown(stats.operation_breakdowns.ai_assistant_usage), icon: Sparkles },
     ] : [];
     const pagination = (result: { total: number } | null, offset: number, setOffset: (offset: number) => void) => {
       const total = result?.total ?? 0;
@@ -4269,12 +4331,13 @@ export default function App() {
       </div>;
     };
     const tableRows = (events: AdminActivity[], withEmail: boolean) => events.length ? <div className="admin-table-scroll"><table className="admin-table">
-      <thead><tr>{withEmail && <th>User</th>}<th>Action</th><th>Entity</th><th>Date and time</th></tr></thead>
+      <thead><tr>{withEmail && <th>User</th>}<th>Action</th><th>Entity</th><th>Date and time</th><th>Duration</th></tr></thead>
       <tbody>{events.map((event) => <tr key={event.id}>
         {withEmail && <td>{event.user_email || `User ${event.user_id}`}</td>}
-        <td><span className="admin-action-tag">{event.action}</span></td>
+        <td><span className="admin-action-tag">{formatAdminAction(event.action)}</span></td>
         <td>{event.entity_type}</td>
         <td>{formatAdminTimestamp(event.created_at)}</td>
+        <td>{formatAdminDuration(event.duration_ms)}</td>
       </tr>)}</tbody>
     </table></div> : <div className="empty-state" role={adminDataBusy ? 'status' : undefined}>{adminDataBusy ? 'Loading activity…' : 'No activity to show yet.'}</div>;
 
@@ -4286,8 +4349,8 @@ export default function App() {
       {adminStatsError && <p className="admin-inline-error" role="alert">{adminStatsError}</p>}
       {adminDataError && <p className="admin-inline-error" role="alert">{adminDataError}</p>}
       <section className="admin-stat-grid" aria-label="Platform statistics">
-        {statCards.map(({ label, value, icon: Icon }) => <article className="admin-stat-card" key={label}>
-          <span><Icon size={18} /></span><div><small>{label}</small><b>{value.toLocaleString()}</b></div>
+        {statCards.map(({ label, value, detail, icon: Icon }) => <article className="admin-stat-card" key={label}>
+          <span><Icon size={18} /></span><div><small>{label}</small><b>{value.toLocaleString()}</b>{detail && <small>{detail}</small>}</div>
         </article>)}
         {!stats && <div className="empty-state">Statistics are temporarily unavailable.</div>}
       </section>

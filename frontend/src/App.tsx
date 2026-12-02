@@ -4349,9 +4349,20 @@ export default function App() {
       {adminStatsError && <p className="admin-inline-error" role="alert">{adminStatsError}</p>}
       {adminDataError && <p className="admin-inline-error" role="alert">{adminDataError}</p>}
       <section className="admin-stat-grid" aria-label="Platform statistics">
-        {statCards.map(({ label, value, detail, icon: Icon }) => <article className="admin-stat-card" key={label}>
-          <span><Icon size={18} /></span><div><small>{label}</small><b>{value.toLocaleString()}</b>{detail && <small>{detail}</small>}</div>
-        </article>)}
+        {statCards.map(({ label, value, detail, icon: Icon }) => label === 'PDF Operations' ? (
+          <details className="admin-stat-card admin-stat-expandable" key={label}>
+            <summary>
+              <span><Icon size={18} /></span>
+              <div><small>{label}</small><b>{value.toLocaleString()}</b></div>
+              <ChevronDown className="admin-stat-chevron" size={15} aria-hidden="true" />
+            </summary>
+            {detail && <small className="admin-stat-breakdown">{detail}</small>}
+          </details>
+        ) : (
+          <article className="admin-stat-card" key={label}>
+            <span><Icon size={18} /></span><div><small>{label}</small><b>{value.toLocaleString()}</b>{detail && <small>{detail}</small>}</div>
+          </article>
+        ))}
         {!stats && <div className="empty-state">Statistics are temporarily unavailable.</div>}
       </section>
       {stats?.historical_activity_limited && <p className="admin-history-note">{stats.historical_activity_note}</p>}

@@ -587,6 +587,8 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .admin-stat-expandable summary > div { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
 .admin-stat-card small { overflow-wrap: anywhere; color: var(--muted); font-size: 9px; }
 .admin-stat-card b { font-size: 17px; }
+.admin-stat-grid > .admin-stat-card:not(.admin-stat-expandable) > div > small:first-child { font-size: 13px; font-weight: 500; line-height: 1.35; }
+.admin-stat-grid > .admin-stat-card:not(.admin-stat-expandable) > div > small:not(:first-child) { font-size: 12px; line-height: 1.45; }
 .admin-stat-expandable { display: block; }
 .admin-stat-expandable summary { display: flex; align-items: center; gap: 10px; list-style: none; cursor: pointer; }
 .admin-stat-expandable summary::-webkit-details-marker { display: none; }

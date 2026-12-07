@@ -5,18 +5,19 @@
 .vx-menu button:hover { background: var(--accent-soft); }
 .vx-bell .icon-button { position: relative; }
 .vx-badge { position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: #d64550; color: #fff; font-size: 10px; font-weight: 700; display: grid; place-items: center; }
-.vx-popover { position: absolute; right: 0; top: calc(100% + 8px); z-index: 60; width: min(360px, 92vw); max-height: 70vh; overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
+.vx-popover { position: absolute; right: 0; top: calc(100% + 8px); z-index: 60; display: flex; width: min(360px, 92vw); max-height: min(70vh, calc(100dvh - 80px)); flex-direction: column; overflow: hidden; overscroll-behavior: contain; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
 .vx-popover header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
 .vx-popover header span { display: flex; gap: 6px; }
 .vx-popover header button { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-soft); color: var(--accent-strong); cursor: pointer; }
 .vx-popover header button:disabled { opacity: .5; cursor: default; }
-.vx-popover ul { list-style: none; margin: 0; padding: 4px; }
+.vx-popover ul { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; list-style: none; margin: 0; padding: 4px; }
 .vx-popover li { display: flex; align-items: flex-start; gap: 4px; border-radius: 8px; }
 .vx-popover li.unread { background: var(--accent-soft); }
 .vx-note-main { flex: 1; display: grid; gap: 2px; text-align: left; padding: 8px 10px; background: transparent; border: 0; color: var(--text); cursor: pointer; }
 .vx-note-main b { font-size: 12px; } .vx-note-main span { font-size: 11px; color: var(--muted); } .vx-note-main small { font-size: 10px; color: var(--muted); }
 .vx-note-delete { border: 0; background: transparent; color: var(--muted); padding: 8px; cursor: pointer; }
 .vx-empty { padding: 16px; font-size: 12px; color: var(--muted); margin: 0; }
+.vx-empty[role="alert"] { color: #9c3842; background: #faeeee; }
 .vx-modal-backdrop { position: fixed; inset: 0; z-index: 100; background: rgb(0 0 0 / 40%); display: grid; place-items: center; padding: 16px; }
 .vx-modal { width: min(560px, 100%); max-height: 90vh; overflow: auto; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 14px; padding: 18px; display: grid; gap: 10px; box-shadow: var(--shadow); }
 .vx-modal header { display: flex; justify-content: space-between; align-items: center; gap: 8px; } .vx-modal h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }

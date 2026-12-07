@@ -49,7 +49,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 .topbar {
   position: sticky;
-  z-index: 8;
+  z-index: 30;
   top: 0;
   display: flex;
   align-items: center;
@@ -712,6 +712,11 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .catalogue-card .tool-status { margin-top: auto; color: var(--accent-strong); font-size: 8px; font-weight: 700; }
 .catalogue-card.not-ready .catalogue-icon { color: var(--muted); background: var(--surface-soft); }
 .catalogue-card.not-ready .tool-status { color: var(--muted); }
+.catalogue-more-card { align-items: center; justify-content: center; color: var(--accent-strong); text-align: center; }
+.catalogue-more-card .catalogue-icon { color: var(--accent-strong); }
+.catalogue-additional { display: grid; grid-template-rows: 0fr; margin-top: 0; opacity: 0; transition: grid-template-rows 280ms ease, margin-top 280ms ease, opacity 200ms ease; }
+.catalogue-additional.expanded { grid-template-rows: 1fr; margin-top: 8px; opacity: 1; }
+.catalogue-additional-inner { min-height: 0; overflow: hidden; }
 .conversion-panel { display: grid; max-width: 100%; gap: 12px; margin-bottom: 16px; }
 .conversion-panel .section-title { margin-bottom: 0; }
 .advanced-tool-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0 12px; }
@@ -1284,3 +1289,22 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 @media print { .tpl-paper { box-shadow: none; } }
 .backend-problem { background: #fef2f2; color: #7f1d1d; border: 1px solid #fecaca; }
 .language-bridge-hint { display: block; margin-top: 6px; color: var(--muted); font-size: 11px; }
+
+button {
+  transition-property: background, border-color, color, box-shadow, filter, transform, translate, scale;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(.2, .8, .2, 1);
+}
+
+button:not(:disabled):hover {
+  translate: 0 -2px;
+  scale: 1.02;
+  box-shadow: 0 8px 20px rgb(27 49 34 / 16%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:not(:disabled):hover {
+    translate: none;
+    scale: 1;
+  }
+}

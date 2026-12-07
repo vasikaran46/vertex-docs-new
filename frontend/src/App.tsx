@@ -296,6 +296,23 @@ const navItems = [
   { name: 'Settings' as const, label: 'Settings', icon: Settings2 },
 ];
 
+const convertFilesToolNames = [
+  'PDF to Word',
+  'Word to PDF',
+  'Split PDF',
+  'Merge PDF',
+  'JPG to PDF',
+  'PDF to PPT',
+  'PPT to PDF',
+  'Sign PDF',
+];
+
+const convertToolDisplayNames: Record<string, string> = {
+  'JPG to PDF': 'Image to PDF',
+  'PDF to PPT': 'PDF to PPTX',
+  'PPT to PDF': 'PPTX to PDF',
+};
+
 const pdfActions: { id: PdfAction; name: string; description: string; icon: typeof FileText }[] = [
   { id: 'info', name: 'PDF information', description: 'View page count and metadata.', icon: FileSearch },
   { id: 'merge', name: 'Merge PDF', description: 'Combine multiple PDF files.', icon: Combine },
@@ -533,6 +550,7 @@ export default function App() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [notice, setNotice] = useState('');
+  const [authError, setAuthError] = useState('');
   const [backendProblem, setBackendProblem] = useState('');
 
   // Make a wrong VITE_API_URL (for example the translation service port 8001) obvious instead of silently failing.
@@ -550,7 +568,8 @@ export default function App() {
     return () => { cancelled = true; controller.abort(); window.clearTimeout(timer); };
   }, []);
   const [search, setSearch] = useState('');
-  const [category, setCategory] = useState('All tools');
+  const [category, setCategory] = useState('Convert Files');
+  const [moreToolsExpanded, setMoreToolsExpanded] = useState(false);
   const [activeConversion, setActiveConversion] = useState<ConversionTool | null>(null);
   const [conversionFile, setConversionFile] = useState<File | null>(null);
   const [conversionOutput, setConversionOutput] = useState<ProcessedPdf | null>(null);
@@ -968,11 +987,46 @@ export default function App() {
 
   const filteredTools = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return Object.entries(groups).flatMap(([group, names]) =>
-      (category === 'All tools' || group === category ? names : [])
-        .filter((toolName) => !query || toolName.toLowerCase().includes(query))
-        .map((toolName) => ({ name: toolName, category: group })),
-    );
+    const seen = new Set<string>();
+    const catalogue = Object.entries(groups).flatMap(([group, names]) =>
+      names.map((name) => ({ name, category: group })),
+    ).filter(({ name }) => {
+      const normalizedName = name.toLowerCase();
+      if (seen.has(normalizedName)) return false;
+      seen.add(normalizedName);
+      return true;
+    });
+
+    conversionTools.forEach((tool) => {
+      const normalizedName = tool.name.toLowerCase();
+      if (!seen.has(normalizedName)) {
+        catalogue.push({
+          name: tool.name,
+          category: tool.outputFormat === 'pdf' ? 'Convert to PDF' : 'Convert from PDF',
+        });
+        seen.add(normalizedName);
+      }
+    });
+
+    const matchingTools = catalogue.filter(({ name, category: toolCategory }) => {
+      const displayName = convertToolDisplayNames[name] ?? name;
+      const matchesSearch = !query || `${name} ${displayName}`.toLowerCase().includes(query);
+      const matchesCategory = category === 'Convert Files' || toolCategory === category;
+      return matchesSearch && matchesCategory;
+    });
+
+    if (category === 'Convert Files') {
+      matchingTools.sort((left, right) => {
+        const leftIndex = convertFilesToolNames.indexOf(left.name);
+        const rightIndex = convertFilesToolNames.indexOf(right.name);
+        if (leftIndex !== -1 && rightIndex !== -1) return leftIndex - rightIndex;
+        if (leftIndex !== -1) return -1;
+        if (rightIndex !== -1) return 1;
+        return 0;
+      });
+    }
+
+    return matchingTools;
   }, [category, search]);
 
   async function savePreferences(values: Partial<Pick<User, 'theme' | 'language' | 'avatar'>>) {
@@ -1010,6 +1064,8 @@ export default function App() {
 
   async function submitAuth() {
     setAuthResolving(true);
+    setAuthError('');
+    setNotice('');
     try {
       const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
       const payload = authMode === 'signup' ? { name, email, password } : { email, password };
@@ -1131,7 +1187,7 @@ export default function App() {
       setPage('Home / Workspace');
       setNotice(authMode === 'signup' ? 'Account created. You are signed in.' : 'You are signed in.');
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Could not sign in.');
+      setAuthError(error instanceof Error ? error.message : 'Could not sign in.');
     } finally {
       setAuthResolving(false);
     }
@@ -4151,6 +4207,124 @@ export default function App() {
   }
 
   function renderTools() {
+    const renderCatalogueCard = (item: { name: string; category: string }) => {
+      const displayName = convertToolDisplayNames[item.name] ?? item.name;
+      const capability = tools.find((tool) => tool.name.toLowerCase() === item.name.toLowerCase());
+      const conversion = conversionTools.find((tool) => tool.name.toLowerCase() === item.name.toLowerCase());
+      const toolName = item.name.toLowerCase();
+      const advancedConfig = advancedToolConfigs[toolName];
+      const providerRequired = advancedConfig?.mode === 'provider-required';
+      const inlineKinds: Record<string, InlineKind> = {
+        'merge pdf': 'merge', 'split pdf': 'split', 'rotate pdf': 'rotate', 'remove pages': 'remove-pages',
+        'extract pages': 'extract-pages', 'organize pdf': 'organize', 'protect pdf': 'protect', 'unlock pdf': 'unlock',
+        'compress pdf': 'compress', 'flip pdf': 'flip', 'read pdf': 'read', 'pdf reader': 'read',
+      };
+      const otherInline: Record<string, 'summarize' | 'edit' | 'doc'> = { 'ai pdf summarizer': 'summarize', 'edit pdf': 'edit', 'word and document editor': 'doc' };
+      const goesToPage: Record<string, PageName> = {
+        'ai documents': 'AI Documents',
+        'document history': 'Document History',
+        'pdf translator': 'Language Bridge',
+        'humanizer': 'Humanizer',
+      };
+      const builtIn = Boolean(inlineKinds[toolName] || otherInline[toolName] || goesToPage[toolName] || toolName === 'vertex ai assistant');
+      const supported = Boolean(conversion)
+        || builtIn
+        || toolName === 'share pdf'
+        || (capability?.supported ?? false)
+        || Boolean(advancedConfig && !providerRequired);
+      const actionByTool: Record<string, PdfAction> = {
+        'merge pdf': 'merge',
+        'split pdf': 'split',
+        'rotate pdf': 'rotate',
+        'remove pages': 'remove-pages',
+        'extract pages': 'extract-pages',
+        'organize pdf': 'organize',
+        'protect pdf': 'protect',
+        'unlock pdf': 'unlock',
+        'pdf to text': 'text',
+        'compress pdf': 'compress',
+        'flip pdf': 'flip',
+      };
+      const supportedAction = actionByTool[toolName];
+      const icon = supported ? <FileText size={20} /> : <CircleAlert size={20} />;
+      return (
+        <button className={`catalogue-card ${supported ? '' : 'not-ready'}`} key={`${item.category}-${item.name}`} onClick={() => {
+          setInlineTool(null);
+          if (!conversion) {
+            if (inlineKinds[toolName] || otherInline[toolName]) {
+              setSelectedAdvancedTool(null); setScanMode(false); setActiveConversion(null);
+              setInlineTool(inlineKinds[toolName] ? { type: 'pdf', kind: inlineKinds[toolName] } : { type: otherInline[toolName] });
+              setPage('Convert');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+              return;
+            }
+            if (goesToPage[toolName]) { setPage(goesToPage[toolName]); return; }
+            if (toolName === 'vertex ai assistant') { setChatOpen(true); return; }
+          }
+          if (conversion) {
+            setSelectedAdvancedTool(null);
+            chooseConversion(convertToolDisplayNames[conversion.name]
+              ? { ...conversion, name: convertToolDisplayNames[conversion.name] }
+              : conversion);
+            setPage('Convert');
+            return;
+          }
+          if (toolName === 'scan to pdf') {
+            if (conversionOutput) URL.revokeObjectURL(conversionOutput.url);
+            setSelectedAdvancedTool(null);
+            setScanMode(true);
+            setActiveConversion(null);
+            setConversionFile(null);
+            setConversionOutput(null);
+            setConversionPreviewText('');
+            setConversionError('');
+            setConversionMessage('');
+            setPage('Convert');
+            return;
+          }
+          if (supportedAction) {
+            setSelectedAdvancedTool(null);
+            setScanMode(false);
+            setPdfAction(supportedAction);
+            setPage('PDF Studio');
+            return;
+          }
+          if (toolName === 'share pdf') {
+            setSelectedAdvancedTool(null);
+            setScanMode(false);
+            setPage('Document History');
+            return;
+          }
+          if (['read pdf', 'pdf reader', 'edit pdf'].includes(toolName)) {
+            setSelectedAdvancedTool(null);
+            setScanMode(false);
+            setPdfAction(toolName === 'read pdf' || toolName === 'pdf reader' ? 'text' : 'info');
+            setPage('PDF Studio');
+            return;
+          }
+          if (advancedConfig) {
+            selectAdvancedTool(item.name);
+            setPage('Convert');
+            return;
+          }
+          setScanMode(false);
+          setNotice(`${item.name} needs a configured processing engine before it can be used.`);
+        }}>
+          <span className="catalogue-icon">{icon}</span><b>{displayName}</b><small>{item.category}</small>
+          <span className="tool-status">{providerRequired ? 'Provider required' : supported ? 'Ready to use' : 'Engine required'}</span>
+        </button>
+      );
+    };
+    const isDefaultCategory = category === 'Convert Files';
+    const searchActive = Boolean(search.trim());
+    const primaryTools = isDefaultCategory
+      ? filteredTools.filter((item) => convertFilesToolNames.includes(item.name))
+      : [];
+    const additionalTools = isDefaultCategory
+      ? filteredTools.filter((item) => !convertFilesToolNames.includes(item.name))
+      : [];
+    const showAdditionalTools = moreToolsExpanded || searchActive;
+
     return (
       <>
         <PageHeading eyebrow="CONVERT & ORGANIZE" title={page} subtitle="Search the complete tool catalogue. Working tools are marked and connected to the backend." />
@@ -4163,117 +4337,25 @@ export default function App() {
         ) : selectedAdvancedTool ? renderAdvancedToolPanel() : scanMode ? renderScanPanel() : renderConversionPanel()}
         <div className="search-bar"><Search size={18} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search documents, tools or features..." /></div>
         <div className="category-tabs" role="tablist" aria-label="Tool categories">
-          {['All tools', ...Object.keys(groups)].map((item) => (
-            <button className={category === item ? 'active' : ''} key={item} role="tab" aria-selected={category === item} onClick={() => setCategory(item)}>{item}</button>
+          {['Convert Files', ...Object.keys(groups)].map((item) => (
+            <button className={category === item ? 'active' : ''} key={item} role="tab" aria-selected={category === item} onClick={() => { setCategory(item); if (item === 'Convert Files') setMoreToolsExpanded(false); }}>{item}</button>
           ))}
         </div>
-        <div className="catalogue-grid">
-          {filteredTools.map((item) => {
-            const capability = tools.find((tool) => tool.name.toLowerCase() === item.name.toLowerCase());
-            const conversion = conversionTools.find((tool) => tool.name.toLowerCase() === item.name.toLowerCase());
-            const toolName = item.name.toLowerCase();
-            const advancedConfig = advancedToolConfigs[toolName];
-            const providerRequired = advancedConfig?.mode === 'provider-required';
-            const inlineKinds: Record<string, InlineKind> = {
-              'merge pdf': 'merge', 'split pdf': 'split', 'rotate pdf': 'rotate', 'remove pages': 'remove-pages',
-              'extract pages': 'extract-pages', 'organize pdf': 'organize', 'protect pdf': 'protect', 'unlock pdf': 'unlock',
-              'compress pdf': 'compress', 'flip pdf': 'flip', 'read pdf': 'read', 'pdf reader': 'read',
-            };
-            const otherInline: Record<string, 'summarize' | 'edit' | 'doc'> = { 'ai pdf summarizer': 'summarize', 'edit pdf': 'edit', 'word and document editor': 'doc' };
-            const goesToPage: Record<string, PageName> = {
-              'ai documents': 'AI Documents',
-              'document history': 'Document History',
-              'pdf translator': 'Language Bridge',
-              'humanizer': 'Humanizer',
-            };
-            const builtIn = Boolean(inlineKinds[toolName] || otherInline[toolName] || goesToPage[toolName] || toolName === 'vertex ai assistant');
-            const supported = Boolean(conversion)
-              || builtIn
-              || toolName === 'share pdf'
-              || (capability?.supported ?? false)
-              || Boolean(advancedConfig && !providerRequired);
-            const actionByTool: Record<string, PdfAction> = {
-              'merge pdf': 'merge',
-              'split pdf': 'split',
-              'rotate pdf': 'rotate',
-              'remove pages': 'remove-pages',
-              'extract pages': 'extract-pages',
-              'organize pdf': 'organize',
-              'protect pdf': 'protect',
-              'unlock pdf': 'unlock',
-              'pdf to text': 'text',
-              'compress pdf': 'compress',
-              'flip pdf': 'flip',
-            };
-            const supportedAction = actionByTool[item.name.toLowerCase()];
-            const icon = supported ? <FileText size={20} /> : <CircleAlert size={20} />;
-            return (
-              <button className={`catalogue-card ${supported ? '' : 'not-ready'}`} key={`${item.category}-${item.name}`} onClick={() => {
-                setInlineTool(null);
-                if (!conversion) {
-                  if (inlineKinds[toolName] || otherInline[toolName]) {
-                    setSelectedAdvancedTool(null); setScanMode(false); setActiveConversion(null);
-                    setInlineTool(inlineKinds[toolName] ? { type: 'pdf', kind: inlineKinds[toolName] } : { type: otherInline[toolName] });
-                    setPage('Convert');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                    return;
-                  }
-                  if (goesToPage[toolName]) { setPage(goesToPage[toolName]); return; }
-                  if (toolName === 'vertex ai assistant') { setChatOpen(true); return; }
-                }
-                if (conversion) {
-                  setSelectedAdvancedTool(null);
-                  chooseConversion(conversion);
-                  setPage('Convert');
-                  return;
-                }
-                if (toolName === 'scan to pdf') {
-                  if (conversionOutput) URL.revokeObjectURL(conversionOutput.url);
-                  setSelectedAdvancedTool(null);
-                  setScanMode(true);
-                  setActiveConversion(null);
-                  setConversionFile(null);
-                  setConversionOutput(null);
-                  setConversionPreviewText('');
-                  setConversionError('');
-                  setConversionMessage('');
-                  setPage('Convert');
-                  return;
-                }
-                if (supportedAction) {
-                  setSelectedAdvancedTool(null);
-                  setScanMode(false);
-                  setPdfAction(supportedAction);
-                  setPage('PDF Studio');
-                  return;
-                }
-                if (toolName === 'share pdf') {
-                  setSelectedAdvancedTool(null);
-                  setScanMode(false);
-                  setPage('Document History');
-                  return;
-                }
-                if (['read pdf', 'pdf reader', 'edit pdf'].includes(toolName)) {
-                  setSelectedAdvancedTool(null);
-                  setScanMode(false);
-                  setPdfAction(toolName === 'read pdf' || toolName === 'pdf reader' ? 'text' : 'info');
-                  setPage('PDF Studio');
-                  return;
-                }
-                if (advancedConfig) {
-                  selectAdvancedTool(item.name);
-                  setPage('Convert');
-                  return;
-                }
-                setScanMode(false);
-                setNotice(`${item.name} needs a configured processing engine before it can be used.`);
-              }}>
-                <span className="catalogue-icon">{icon}</span><b>{item.name}</b><small>{item.category}</small>
-                <span className="tool-status">{providerRequired ? 'Provider required' : supported ? 'Ready to use' : 'Engine required'}</span>
-              </button>
-            );
-          })}
-        </div>
+        {isDefaultCategory ? <>
+          <div className="catalogue-grid">
+            {primaryTools.map(renderCatalogueCard)}
+            {!searchActive && <button className="catalogue-card catalogue-more-card" type="button" aria-expanded={moreToolsExpanded} onClick={() => setMoreToolsExpanded((expanded) => !expanded)}>
+              <span className="catalogue-icon"><ChevronDown size={20} /></span>
+              <b>{moreToolsExpanded ? 'Show Less' : 'More Tools'}</b>
+              <small>{moreToolsExpanded ? 'Hide additional tools' : 'Browse all tools'}</small>
+            </button>}
+          </div>
+          <div className={`catalogue-additional ${showAdditionalTools ? 'expanded' : ''}`} aria-hidden={!showAdditionalTools} inert={!showAdditionalTools}>
+            <div className="catalogue-additional-inner">
+              <div className="catalogue-grid">{additionalTools.map(renderCatalogueCard)}</div>
+            </div>
+          </div>
+        </> : <div className="catalogue-grid">{filteredTools.map(renderCatalogueCard)}</div>}
       </>
     );
   }
@@ -4706,12 +4788,13 @@ export default function App() {
                 <div className="auth-benefit"><Check size={15} /><span>Use any valid email when creating your account</span></div>
               </section>
               <form className="auth-panel panel" onSubmit={(event) => { event.preventDefault(); void submitAuth(); }}>
-                <div className="auth-tabs"><button type="button" className={authMode === 'login' ? 'active' : ''} onClick={() => { setAuthMode('login'); setNotice(''); }}>Sign in</button><button type="button" className={authMode === 'signup' ? 'active' : ''} onClick={() => { setAuthMode('signup'); setNotice(''); }}>Create account</button></div>
+                <div className="auth-tabs"><button type="button" className={authMode === 'login' ? 'active' : ''} onClick={() => { setAuthMode('login'); setNotice(''); setAuthError(''); }}>Sign in</button><button type="button" className={authMode === 'signup' ? 'active' : ''} onClick={() => { setAuthMode('signup'); setNotice(''); setAuthError(''); }}>Create account</button></div>
                 <div><h2 className="auth-form-title">{authMode === 'signup' ? 'Create your account' : 'Welcome back'}</h2><p className="auth-form-subtitle">{authMode === 'signup' ? 'Use any valid email address and create a password.' : 'Use the email and password you registered with.'}</p></div>
-                {authMode === 'signup' && <label className="field-label">Name<input required minLength={2} maxLength={120} value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" placeholder="Your name" /></label>}
-                <label className="field-label">Email address<input required type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" placeholder="you@example.com" /></label>
-                <label className="field-label">Password<input required minLength={8} maxLength={128} type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} placeholder="At least 8 characters" /></label>
+                {authMode === 'signup' && <label className="field-label">Name<input required minLength={2} maxLength={120} value={name} onChange={(event) => { setName(event.target.value); setAuthError(''); }} autoComplete="name" placeholder="Your name" /></label>}
+                <label className="field-label">Email address<input required type="email" value={email} onChange={(event) => { setEmail(event.target.value); setAuthError(''); }} autoComplete="email" placeholder="you@example.com" /></label>
+                <label className="field-label">Password<input required minLength={8} maxLength={128} type="password" value={password} onChange={(event) => { setPassword(event.target.value); setAuthError(''); }} autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} placeholder="At least 8 characters" /></label>
                 <button className="primary full-button" type="submit">{authMode === 'signup' ? 'Create account' : 'Sign in securely'}</button>
+                {authError && <p className="ai-error" role="alert">{authError}</p>}
                 {notice && <p className="inline-hint" role="status">{notice}</p>}
                 <small className="auth-footnote"><LockKeyhole size={13} /> Passwords are stored as secure hashes, never as plain text.</small>
               </form>
@@ -4898,7 +4981,7 @@ export default function App() {
         <aside className="sidebar">
           <span className="sidebar-caption">WORKSPACE</span>
           <nav>          {navItems.slice(0, 8).map(({ name: itemName, label, icon: Icon }) => (
-            <button className={page === itemName || (itemName === 'Settings' && settingsPages.includes(page)) ? 'active' : ''} key={itemName} onClick={() => { setPage(itemName); if (itemName === 'AI Documents') setChatOpen(false); }}><Icon size={18} /><span>{label}</span></button>
+            <button className={page === itemName || (itemName === 'Settings' && settingsPages.includes(page)) ? 'active' : ''} key={itemName} onClick={() => { setPage(itemName); if (itemName === 'Convert') { setCategory('Convert Files'); setSearch(''); setMoreToolsExpanded(false); } if (itemName === 'AI Documents') setChatOpen(false); }}><Icon size={18} /><span>{label}</span></button>
           ))}</nav>
           {token && adminAccess === 'allowed' && <nav className="admin-sidebar-nav" aria-label="Administration">
             <button className={page === 'Admin Dashboard' ? 'active' : ''} onClick={() => setPage('Admin Dashboard')}><ShieldCheck size={18} /><span>Admin Dashboard</span></button>

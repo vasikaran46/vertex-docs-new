@@ -39,6 +39,14 @@ Open http://localhost:5173
 Add `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` to `backend/.env`.
 SQLite is used locally. PostgreSQL can be configured through `DATABASE_URL`.
 
+## Enable OCR languages (Windows)
+OCR requires Tesseract. Install it and the 12 higher-accuracy language models, then restart the backend:
+```powershell
+winget install UB-Mannheim.TesseractOCR
+.\backend\scripts\install_ocr_languages.ps1
+```
+The installer places language data under `%LOCALAPPDATA%\VertexOCR\tessdata`. The OCR language picker only shows models detected by the backend.
+
 ## Connect the backend to Supabase Postgres
 
 The backend uses SQLAlchemy, so use Supabase's PostgreSQL connection URI. The `psycopg` driver is included in `backend/requirements.txt`; no Supabase client SDK or Supabase API key is required for this database connection.

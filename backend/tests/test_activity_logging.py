@@ -250,6 +250,7 @@ class ActivityLoggingTests(ApiTestCase):
                 session.query(AssistantMessage)
                 .join(AssistantConversation, AssistantConversation.id == AssistantMessage.conversation_id)
                 .filter(AssistantConversation.owner_id == user_id)
+                .filter(AssistantMessage.role == "assistant")
                 .count()
             )
         self.assertEqual(count > 0, expected)

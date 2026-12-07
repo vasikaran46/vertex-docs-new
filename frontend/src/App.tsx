@@ -653,6 +653,7 @@ export default function App() {
   const [pdfSaveBusy, setPdfSaveBusy] = useState(false);
   const [pdfResult, setPdfResult] = useState('');
   const [pdfOutput, setPdfOutput] = useState<ProcessedPdf | null>(null);
+  const [editorConversionSource, setEditorConversionSource] = useState<File | null>(null);
   const [editorText, setEditorText] = useState('');
   const [editorUndoHistory, setEditorUndoHistory] = useState<EditorSnapshot[]>([]);
   const [editorRedoHistory, setEditorRedoHistory] = useState<EditorSnapshot[]>([]);
@@ -1342,19 +1343,17 @@ export default function App() {
     }
   }
 
-  /** Save OCR output as a workspace text file so AI Documents and other tools can use it. */
+  /** Save OCR output and open the saved text in AI Documents. */
   async function useOcrTextWithAi(text: string) {
-    if (!token || !text.trim()) return;
-    try {
-      const body = new FormData();
-      body.append('file', new File([text], 'ocr-result.txt', { type: 'text/plain' }));
-      const saved = await apiJson<DocumentItem>('/api/documents/upload', token, { method: 'POST', body });
-      await loadDocuments();
-      chooseAiDocument(String(saved.id));
-      setPage('AI Documents');
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Could not save the OCR text.');
-    }
+    if (!token) throw new Error('Sign in before sending OCR text to AI Documents.');
+    if (!text.trim()) throw new Error('There is no readable OCR text to send.');
+    const body = new FormData();
+    body.append('file', new File([text], 'ocr-result.txt', { type: 'text/plain' }));
+    const saved = await apiJson<DocumentItem>('/api/documents/upload', token, { method: 'POST', body });
+    setDocuments((current) => [saved, ...current.filter((item) => item.id !== saved.id)]);
+    chooseAiDocument(String(saved.id));
+    setAiDocMode('summary');
+    setPage('AI Documents');
   }
 
   function openNotification(notification: AppNotification) {
@@ -2887,7 +2886,7 @@ export default function App() {
   }
 
   function startBlankDocument() {
-    const hasWork = Boolean(pdfOutput || pdfFiles.length || editorPlainText(editorText).trim() || editorImagePreview || drawingHistory.length);
+    const hasWork = Boolean(pdfOutput || editorConversionSource || pdfFiles.length || editorPlainText(editorText).trim() || editorImagePreview || drawingHistory.length);
     if (hasWork && !window.confirm('Start a new blank document? Anything you have not saved or downloaded will be cleared.')) return;
     resetEditor();
     setPdfAction('info');
@@ -2957,6 +2956,7 @@ export default function App() {
     setEditorCropBottom(0);
     setPdfFiles([]);
     setEditorPdfFile(null);
+    setEditorConversionSource(null);
     setPdfPageImage('');
     setPdfPageNumber(1);
     setPdfPageCount(1);
@@ -3022,6 +3022,41 @@ export default function App() {
 
   function selectPdfFiles(files: File[], forceSingle = false) {
     const selected = files.filter((file) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'));
+    const otherFiles = files.filter((file) => !selected.includes(file));
+    if (otherFiles.length) {
+      if (pdfAction !== 'info' || selected.length || otherFiles.length !== 1) {
+        setPdfResult('PDF tools require PDF files. To convert a document, choose one file while PDF information is selected.');
+        return;
+      }
+      const source = otherFiles[0];
+      const extension = source.name.split('.').pop()?.toLowerCase() ?? '';
+      if (!AI_READABLE_EXTENSIONS.includes(extension)) {
+        setPdfResult('This file type is not supported. Choose a PDF, Word, PowerPoint, Excel, image, text, or other supported document.');
+        return;
+      }
+      if (source.size > 50 * 1024 * 1024) {
+        setPdfResult('Files must be 50 MB or smaller.');
+        return;
+      }
+      setPdfFiles([]);
+      setEditorPdfFile(null);
+      setEditorConversionSource(source);
+      setEditorText('');
+      setEditorUndoHistory([]);
+      setEditorRedoHistory([]);
+      setEditorImageSource('');
+      setEditorImageName('');
+      setEditorImageSelected(false);
+      setDrawingHistory([]);
+      setPdfPageImage('');
+      setPdfPageNumber(1);
+      setPdfPageCount(1);
+      setPdfOutput(null);
+      setPdfRenderError('');
+      setEditorError('');
+      setPdfResult(`${source.name} is selected. Choose Create PDF to convert it and preview the result here.`);
+      return;
+    }
     if (!selected.length) {
       setPdfResult('Choose a PDF file to open in the workspace.');
       return;
@@ -3033,6 +3068,7 @@ export default function App() {
     const chosen = pdfAction === 'merge' && !forceSingle ? [...pdfFiles, ...selected] : selected.slice(0, 1);
     setPdfFiles(chosen);
     setEditorPdfFile(chosen[0]);
+    setEditorConversionSource(null);
     setEditorText('');
     setEditorUndoHistory([]);
     setEditorRedoHistory([]);
@@ -3361,9 +3397,79 @@ export default function App() {
     return overlay.toDataURL('image/png').split(',')[1];
   }
 
+  async function convertEditorSource(options: { save?: boolean; download?: boolean } = {}) {
+    const source = editorConversionSource;
+    if (!source || !token || editorBusy) return;
+    setEditorBusy(true);
+    setPdfBusy(true);
+    if (options.save) setPdfSaveBusy(true);
+    setPdfProcessingMessage(`Creating a PDF from ${source.name}…`);
+    setEditorError('');
+    setPdfResult('');
+    try {
+      const form = new FormData();
+      form.append('file', source);
+      form.append('output_format', editorExportFormat);
+      const response = await fetch(`${API}/api/pdf/convert`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+      const blob = await response.blob();
+      if (editorExportFormat === 'pdf' && blob.type !== 'application/pdf') {
+        throw new Error('The converter did not return a PDF. Please try another supported document.');
+      }
+      const baseName = source.name.replace(/\.[^.]+$/, '') || 'document';
+      const file = new File([blob], `${baseName}.${editorExportFormat}`, { type: blob.type });
+      const url = URL.createObjectURL(file);
+      setPdfOutput({ file, url });
+      setEditorConversionSource(null);
+      setEditorText('');
+      setEditorUndoHistory([]);
+      setEditorRedoHistory([]);
+      setEditorImageSource('');
+      setEditorImageName('');
+      setEditorImageSelected(false);
+      setDrawingHistory([]);
+      setPdfPageImage('');
+      setPdfPageNumber(1);
+      if (editorExportFormat === 'pdf') {
+        setPdfFiles([file]);
+        setEditorPdfFile(file);
+        void renderPdfPage(file, 1);
+      } else {
+        setPdfFiles([]);
+        setEditorPdfFile(null);
+      }
+      let resultMessage = `Created “${file.name}”. Review it here, then download or save it.`;
+      if (options.save) {
+        const savedName = await saveFileToWorkspace(file);
+        resultMessage = `Created and saved “${savedName}” to your workspace.`;
+      }
+      if (options.download) {
+        triggerDownload(file, url);
+        resultMessage = `Created and downloaded “${file.name}”.`;
+      }
+      setPdfResult(resultMessage);
+      encourageUser(`Your ${editorExportFormat.toUpperCase()} is ready. Review it, then save or download it.`);
+    } catch (error) {
+      setEditorError(error instanceof Error ? error.message : 'The document could not be converted to PDF.');
+    } finally {
+      setEditorBusy(false);
+      setPdfBusy(false);
+      setPdfProcessingMessage('');
+      if (options.save) setPdfSaveBusy(false);
+    }
+  }
+
   async function exportEditor(options: { save?: boolean; download?: boolean } = {}) {
     if (!token) {
       setEditorError('Sign in to export documents to the backend.');
+      return;
+    }
+    if (editorConversionSource) {
+      await convertEditorSource(options);
       return;
     }
     const canvas = drawingCanvasRef.current;
@@ -3619,7 +3725,7 @@ export default function App() {
     ];
     const drawCanvas = drawingCanvasRef.current;
     const hasDrawing = Boolean(drawCanvas && drawingHistory.length);
-    const hasEditorWork = Boolean(pdfOutput || pdfFiles.length || editorPlainText(editorText).trim() || editorImagePreview || drawingHistory.length);
+    const hasEditorWork = Boolean(pdfOutput || editorConversionSource || pdfFiles.length || editorPlainText(editorText).trim() || editorImagePreview || drawingHistory.length);
     return (
       <>
         <PageHeading eyebrow="PDF STUDIO" title="A clear space for document work" subtitle="Edit a new page or run a PDF tool. Results appear here for review before you keep them." />
@@ -3641,8 +3747,8 @@ export default function App() {
         <div className="pdf-editor-toolbar">
           <button onClick={openNewPageDialog}><FilePlus2 size={15} /> New page</button>
           <button className="primary" onClick={startBlankDocument}><FilePlus2 size={15} /> New Blank Document</button>
-          <button onClick={() => pdfFileInputRef.current?.click()}><UploadCloud size={15} /> Open PDF</button>
-          <input ref={pdfFileInputRef} type="file" accept="application/pdf,.pdf" onChange={(event) => { selectPdfFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
+          <button onClick={() => pdfFileInputRef.current?.click()}><UploadCloud size={15} /> Open document</button>
+          <input ref={pdfFileInputRef} type="file" accept={pdfAction === 'info' ? AI_READABLE_ACCEPT : 'application/pdf,.pdf'} onChange={(event) => { selectPdfFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
           <button disabled={!token || pdfSaveBusy || editorBusy || (!pdfOutput && !hasEditorWork)} onClick={() => void saveEditor()}><Save size={15} /> {pdfSaveBusy ? 'Saving…' : 'Save'}</button>
           <button disabled={!editorUndoHistory.length} onClick={undoEditor}><Undo2 size={15} /> Undo</button>
           <button disabled={!editorRedoHistory.length} onClick={redoEditor}><Redo2 size={15} /> Redo</button>
@@ -3699,8 +3805,9 @@ export default function App() {
               <b>{pdfOutput?.file.name || pdfFiles[0]?.name || 'Untitled document'}</b>
               <small>{hasPdfCanvas ? `Page ${pdfPageNumber} of ${pdfPageCount}` : 'A4 · 1 page'}</small>
             </div>
-            <div className={`editor-stage ${editorDropActive ? 'editor-drop-active' : ''}`} onDragOver={(event) => { event.preventDefault(); setEditorDropActive(true); }} onDragLeave={() => setEditorDropActive(false)} onDrop={(event) => { event.preventDefault(); setEditorDropActive(false); const file = event.dataTransfer.files[0]; if (file?.type === 'application/pdf' || file?.name.toLowerCase().endsWith('.pdf')) selectPdfFiles(Array.from(event.dataTransfer.files)); else void loadEditorImage(file); }}>
-              {pdfOutput && pdfOutput.file.type !== 'application/pdf' ? <div className="editor-nonpdf-result"><FileText size={32} /><b>{pdfOutput.file.name} is ready</b><span>Preview is available after you download or open this file.</span></div>
+            <div className={`editor-stage ${editorDropActive ? 'editor-drop-active' : ''}`} onDragOver={(event) => { event.preventDefault(); setEditorDropActive(true); }} onDragLeave={() => setEditorDropActive(false)} onDrop={(event) => { event.preventDefault(); setEditorDropActive(false); const file = event.dataTransfer.files[0]; if (file?.type.startsWith('image/')) void loadEditorImage(file); else selectPdfFiles(Array.from(event.dataTransfer.files)); }}>
+              {editorConversionSource ? <div className="editor-nonpdf-result"><FileText size={32} /><b>{editorConversionSource.name} is ready to convert</b><span>Choose Create {editorExportFormat.toUpperCase()} to convert it and display the result here.</span></div>
+                : pdfOutput && pdfOutput.file.type !== 'application/pdf' ? <div className="editor-nonpdf-result"><FileText size={32} /><b>{pdfOutput.file.name} is ready</b><span>Preview is available after you download or open this file.</span></div>
                 : hasPdfCanvas || (!pdfSourceUrl && !pdfOutput) ? <div className="editor-page" ref={editorPageRef} style={hasPdfCanvas ? { aspectRatio: `${pdfPageDimensions.width} / ${pdfPageDimensions.height}` } : undefined} onClick={(event) => { if (!(event.target instanceof Element) || !event.target.closest('.editor-page-photo, .editor-image-float-tools, .editor-image-resize-handle')) setEditorImageSelected(false); }} onPointerMove={editorPagePointerMove} onPointerUp={editorPagePointerUp} onPointerCancel={editorPagePointerUp}>
                   {hasPdfCanvas && <img className="editor-page-pdf-bg" src={pdfPageImage} alt={`PDF page ${pdfPageNumber}`} draggable={false} />}
                   <div
@@ -3778,8 +3885,8 @@ export default function App() {
               {pdfFiles.length < 2 && <small className="merge-pdf-requirement">Add at least two PDFs to enable merging.</small>}
             </section> : <label className="file-drop" onClick={() => pdfFileInputRef.current?.click()}>
               <UploadCloud size={22} />
-              <b>{pdfFiles.length ? pdfFiles.map((file) => file.name).join(', ') : 'Choose a PDF file'}</b>
-              <small>{pdfFiles.length ? `${pdfFiles.length} file${pdfFiles.length === 1 ? '' : 's'} selected` : 'PDF files only'}</small>
+              <b>{editorConversionSource?.name || (pdfFiles.length ? pdfFiles.map((file) => file.name).join(', ') : pdfAction === 'info' ? 'Choose a document or PDF' : 'Choose a PDF file')}</b>
+              <small>{editorConversionSource ? 'Ready to convert to PDF' : pdfFiles.length ? `${pdfFiles.length} file${pdfFiles.length === 1 ? '' : 's'} selected` : pdfAction === 'info' ? 'PDF, Word, PowerPoint, Excel, images, text and more · up to 50 MB' : 'PDF files only'}</small>
             </label>}
             {editorPdfFile && <div className="editor-page-navigation">
               <button disabled={pdfRendering || pdfPageNumber <= 1} onClick={() => changePdfPage(pdfPageNumber - 1)}>Previous</button>
@@ -4094,7 +4201,7 @@ export default function App() {
     const config = advancedToolConfigs[selectedAdvancedTool.toLowerCase()];
     if (!config) return null;
     const lowered = selectedAdvancedTool.toLowerCase();
-    if (lowered === 'ocr pdf') return <OcrPanel token={token} onUseText={(text) => void useOcrTextWithAi(text)} />;
+    if (lowered === 'ocr pdf') return <OcrPanel token={token} onUseText={useOcrTextWithAi} />;
     if (lowered === 'request signature') return <SignatureRequestPanel token={token} documents={documents} onChanged={() => setHistoryTick((value) => value + 1)} onOpenDocument={(id) => { const found = documents.find((item) => item.id === id); if (found) void openDocument(found); else void loadDocuments(); }} />;
     if (lowered === 'pdf annotator') return <section className="panel advanced-tool-panel"><div className="conversion-heading"><div><h2>PDF Annotator</h2><p>{config.description}</p></div></div>{!token ? <p className="inline-hint">Sign in to annotate documents.</p> : <div className="vx-form-grid"><label className="vx-field vx-wide">Choose a PDF from your workspace<select value="" onChange={(event) => { const found = documents.find((item) => String(item.id) === event.target.value); if (found) setAnnotateTarget(found); }}><option value="">Select a document…</option>{documents.filter((item) => item.name.toLowerCase().endsWith('.pdf')).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label></div>}</section>;
     const multiple = config.fileCount === 2;

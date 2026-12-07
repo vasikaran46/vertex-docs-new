@@ -15,19 +15,20 @@ IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
 
 def ocr_status() -> dict:
     executable = ocr.tesseract_executable()
-    languages = ocr.available_languages() if executable else ()
-    available = bool(executable and languages)
+    installed_languages = ocr.available_languages() if executable else ()
+    language_codes = {
+        code: tess
+        for code, tess in ocr.LANGUAGE_CODES.items()
+        if tess in installed_languages
+    }
+    available = bool(executable and language_codes)
     return {
-        "available": True,
-        "engine": "tesseract" if available else "direct-extractor",
-        "languages": list(languages) if available else ["en", "ta", "hi"],
-        "supported_language_codes": {
-            code: tess for code, tess in ocr.LANGUAGE_CODES.items() if tess in languages
-        } if available else {
-            "en": "eng", "ta": "tam", "hi": "hin"
-        },
+        "available": available,
+        "engine": "tesseract" if available else "unavailable",
+        "languages": list(language_codes.values()),
+        "supported_language_codes": language_codes,
         "max_pages": ocr.MAX_OCR_PAGES,
-        "reason": None,
+        "reason": None if available else ocr.ocr_unavailable_reason(),
     }
 
 
@@ -48,7 +49,7 @@ def ocr_document(data: bytes, filename: str, language_code: str | None = None) -
         raise HTTPException(413, "Files must be 50 MB or smaller")
     extension = (filename or "").rsplit(".", 1)[-1].lower() if "." in (filename or "") else ""
     if extension in IMAGE_EXTENSIONS:
-        text = ocr.image_text_with_ocr(data)
+        text = ocr.image_text_with_ocr(data, language_code)
         pages = [{"page": 1, "method": "ocr", "characters": len(text), "text": text, "warning": None}]
         return _summary(pages, language_code, total_pages=1, truncated=False)
     try:
@@ -72,7 +73,8 @@ def ocr_document(data: bytes, filename: str, language_code: str | None = None) -
                 pages.append({"page": index + 1, "method": "text-layer", "characters": 0,
                               "text": "(Scanned image page. Tesseract OCR is needed to extract text from image-only scans.)", "warning": "Scanned image without text layer"})
                 continue
-            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(2.5, 2.5), alpha=False)
+            scale = 300 / 72
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
             text, warning = _ocr_page_image(pixmap.tobytes("png"), language_code)
             pages.append({"page": index + 1, "method": "ocr", "characters": len(text),
                           "text": text, "warning": warning})

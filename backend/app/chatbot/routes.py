@@ -121,6 +121,7 @@ async def llm_chat(
     models = get_fallback_models(preferred_model or cfg["model"], cfg["provider"])
 
     problems: list[str] = []
+    rate_limited = False
     for model in models:
         for use_tools in ([True, False] if tools else [False]):
             body: dict[str, Any] = {
@@ -152,13 +153,16 @@ async def llm_chat(
 
             problems.append(f"{model}: HTTP {response.status_code} {response.text[:120]}")
             if response.status_code in (401, 403):
-                raise HTTPException(401, "AI service key is missing or invalid. Check backend/.env.")
+                raise HTTPException(401, "AI service key is missing or invalid. Check LLM_API_KEY in backend/.env.")
             if response.status_code == 429:
-                raise HTTPException(429, "Too many requests to AI service. Please try again in a moment.")
+                rate_limited = True
+                break
             if use_tools and response.status_code in (400, 404, 422):
                 continue  # retry the same model without tool calling
             break
 
+    if rate_limited:
+        raise HTTPException(429, "All configured AI models are currently rate-limited. Please try again later.")
     raise HTTPException(502, "No configured AI model answered. " + " | ".join(problems[-3:]))
 
 

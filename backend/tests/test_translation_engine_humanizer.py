@@ -7,7 +7,7 @@ from unittest import mock
 
 import httpx
 
-from .support import ApiTestCase  # noqa: F401  (sets env + sqlite before app import)
+from tests.support import ApiTestCase  # noqa: F401  (sets env + sqlite before app import)
 from app import translation_engine as engine
 from app.humanizer import clean_model_output, humanize_local, looks_non_english
 from app.doc_retrieval import extractive_answer, relevant_context
@@ -467,10 +467,15 @@ class ChatbotFallbackTests(ApiTestCase):
         super().setUp()
         _, token = self.create_account()
         self.headers = {"Authorization": f"Bearer {token}"}
-        os.environ.update({"LLM_API_KEY": "k", "LLM_BASE_URL": "http://llm.test/v1", "LLM_MODEL": "first/model:free"})
+        os.environ.update({
+            "LLM_PROVIDER": "openrouter",
+            "LLM_API_KEY": "k",
+            "LLM_BASE_URL": "http://llm.test/v1",
+            "LLM_MODEL": "first/model:free",
+        })
 
     def tearDown(self):
-        for name in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
+        for name in ("LLM_PROVIDER", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
             os.environ.pop(name, None)
 
     def _chat(self, handler, stream=False):
@@ -513,11 +518,11 @@ class ChatbotFallbackTests(ApiTestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["text"], "From fallback")
         self.assertEqual(tried[0], "first/model:free")
-        self.assertIn("inclusionai/ling-3.2-flash:free", tried)
+        self.assertEqual(tried[1], "openai/gpt-4o-mini")
 
     def test_rejected_key_gives_clear_error(self):
         r = self._chat(lambda req: httpx.Response(401, json={"error": "bad key"}))
-        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.status_code, 401)
         self.assertIn("LLM_API_KEY", r.json()["detail"])
 
     def test_streaming_reports_failure_as_event_not_crash(self):

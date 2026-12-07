@@ -1,5 +1,6 @@
 import io
 import unittest
+from unittest.mock import patch
 
 import pymupdf
 from PIL import Image, ImageDraw, ImageFont
@@ -47,6 +48,49 @@ class OcrEndpointTests(ApiTestCase):
         self.assertIn("available", body)
         if not body["available"]:
             self.assertTrue(body["reason"])
+
+    def test_status_does_not_claim_ocr_is_available_without_tesseract(self):
+        with patch("app.ocr.tesseract_executable", return_value=None):
+            status = ocr_status()
+        self.assertFalse(status["available"])
+        self.assertEqual(status["engine"], "unavailable")
+        self.assertEqual(status["languages"], [])
+        self.assertEqual(status["supported_language_codes"], {})
+        self.assertIn("Tesseract", status["reason"])
+
+    def test_status_requires_a_supported_text_language(self):
+        with patch("app.ocr.tesseract_executable", return_value="tesseract"), patch(
+            "app.ocr.available_languages", return_value=("osd",)
+        ):
+            status = ocr_status()
+        self.assertFalse(status["available"])
+        self.assertEqual(status["languages"], [])
+        self.assertIn("no language data", status["reason"])
+
+    def test_selected_non_english_ocr_language_also_uses_english_for_mixed_documents(self):
+        with patch("app.ocr.available_languages", return_value=("tam", "eng")):
+            self.assertEqual(ocr.selected_languages("ta"), ["tam", "eng"])
+
+    def test_status_advertises_all_supported_languages_when_models_are_installed(self):
+        language_models = tuple(ocr.LANGUAGE_CODES.values())
+        with patch("app.ocr.tesseract_executable", return_value="tesseract"), patch(
+            "app.ocr.available_languages", return_value=language_models
+        ):
+            status = ocr_status()
+        self.assertTrue(status["available"])
+        self.assertEqual(status["supported_language_codes"], ocr.LANGUAGE_CODES)
+
+    def test_image_ocr_passes_selected_language_to_engine(self):
+        with patch("app.ocr.ocr_image", return_value="தமிழ் உரை") as recognize:
+            response = self.client.post(
+                "/api/pdf/ocr",
+                headers=self.headers(),
+                data={"language": "ta"},
+                files={"file": ("receipt.png", text_image("OCR TEST"), "image/png")},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        recognize.assert_called_once()
+        self.assertEqual(recognize.call_args.kwargs["language_code"], "ta")
 
     def test_requires_login_and_rejects_garbage(self):
         self.assertEqual(self.client.post("/api/pdf/ocr", files={"file": ("a.pdf", b"x", "application/pdf")}).status_code, 401)

@@ -27,7 +27,7 @@ _ALLOWED_ACTIONS = {
 }
 _ENTITY_TYPES = {
     "user", "document", "pdf_operation", "translation",
-    "assistant", "assistant_conversation", "chat_attachment", "signature_request",
+    "assistant", "assistant_conversation", "chat_attachment", "chat_session", "signature_request",
 }
 _INTEGER_FIELDS = {
     "file_size_bytes", "input_size_bytes", "output_size_bytes", "target_size_bytes",

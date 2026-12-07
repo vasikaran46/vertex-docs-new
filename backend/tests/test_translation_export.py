@@ -97,7 +97,9 @@ class ExportAndTranslationApiTests(ApiTestCase):
 
     def test_languages_report_unavailable_without_provider(self):
         headers = self.headers()
-        with patch("app.routers.translation.llm_setting", side_effect=lambda name, default="": ""):
+        with patch("app.routers.translation.configured_providers", return_value=[]), patch(
+            "app.routers.translation.llm_setting", side_effect=lambda name, default="": ""
+        ):
             r = self.client.get("/api/translation/languages?probe=true", headers=headers)
         body = r.json()
         self.assertFalse(body["provider_configured"])
@@ -119,7 +121,8 @@ class ExportAndTranslationApiTests(ApiTestCase):
         def settings(name, default=""):
             return {"LLM_API_KEY": "k", "LLM_BASE_URL": "http://x/v1", "LLM_MODEL": "probe-model"}.get(name, default)
 
-        with patch("app.routers.translation.ai_completion", fake_completion), \
+        with patch("app.routers.translation.configured_providers", return_value=[]), \
+             patch("app.routers.translation.ai_completion", fake_completion), \
              patch("app.routers.translation.llm_setting", settings), \
              patch("app.routers.translation.llm_models", lambda: ["probe-model"]):
             r = self.client.get("/api/translation/languages?probe=true", headers=headers)
@@ -138,7 +141,8 @@ class ExportAndTranslationApiTests(ApiTestCase):
             calls.append(messages[0]["content"])
             return "Please send the report tomorrow."  # provider ignores the target language
 
-        with patch("app.routers.ai.ai_completion", fake_completion):
+        with patch("app.routers.ai.translate_with_providers", return_value=None), \
+             patch("app.routers.ai.ai_completion", fake_completion):
             r = self.client.post("/api/ai/translate", headers=headers, json={
                 "text": "வணக்கம் நண்பர்களே. Please send the report tomorrow.",
                 "source_language": "auto", "target_language": "hi"})
@@ -155,7 +159,8 @@ class ExportAndTranslationApiTests(ApiTestCase):
             calls.append(1)
             return "नमस्ते दोस्तों। कृपया कल रिपोर्ट भेजें।"
 
-        with patch("app.routers.ai.ai_completion", fake_completion):
+        with patch("app.routers.ai.translate_with_providers", return_value=None), \
+             patch("app.routers.ai.ai_completion", fake_completion):
             r = self.client.post("/api/ai/translate", headers=headers, json={
                 "text": "வணக்கம் நண்பர்களே. Please send the report tomorrow.",
                 "source_language": "auto", "target_language": "hi"})

@@ -9,7 +9,7 @@ type Status = { available: boolean; languages: string[]; supported_language_code
 
 const NAMES: Record<string, string> = { en: 'English', ta: 'Tamil', hi: 'Hindi', ml: 'Malayalam', te: 'Telugu', kn: 'Kannada', bn: 'Bengali', sa: 'Sanskrit', fr: 'French', de: 'German', es: 'Spanish', ja: 'Japanese' };
 
-type Props = { token: string | null; onUseText?: (text: string) => void };
+type Props = { token: string | null; onUseText?: (text: string) => void | Promise<void> };
 
 export function OcrPanel({ token, onUseText }: Props) {
   const [status, setStatus] = useState<Status | null>(null);
@@ -19,6 +19,7 @@ export function OcrPanel({ token, onUseText }: Props) {
   const [result, setResult] = useState<Result | null>(null);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
+  const [sendingToAi, setSendingToAi] = useState(false);
 
   useEffect(() => {
     if (!token) return;
@@ -43,6 +44,15 @@ export function OcrPanel({ token, onUseText }: Props) {
     if (!result?.text) return;
     try { await navigator.clipboard.writeText(result.text); setCopied(true); window.setTimeout(() => setCopied(false), 1500); }
     catch { setError('Could not copy to the clipboard.'); }
+  }
+
+  async function sendToAiDocuments() {
+    if (!onUseText || !result?.text || sendingToAi) return;
+    setSendingToAi(true);
+    setError('');
+    try { await onUseText(result.text); }
+    catch (failure) { setError(networkMessage(failure, 'Could not send OCR text to AI Documents.')); }
+    finally { setSendingToAi(false); }
   }
 
   const codes = status ? Object.keys(status.supported_language_codes) : [];
@@ -76,7 +86,7 @@ export function OcrPanel({ token, onUseText }: Props) {
         </div>
         <div className="vx-row-actions">
           <ExportMenu token={token} text={result.text} title={(file?.name ?? 'ocr-result').replace(/\.[^.]+$/, '') + '-ocr'} source="ocr" />
-          {onUseText && <button disabled={!result.text} onClick={() => onUseText(result.text)}>Use text in AI Documents</button>}
+          {onUseText && <button disabled={!result.text || sendingToAi} onClick={() => void sendToAiDocuments()}>{sendingToAi ? 'Sending to AI Documents…' : 'Use text in AI Documents'}</button>}
         </div>
       </>}
     </section>

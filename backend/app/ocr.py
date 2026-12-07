@@ -125,13 +125,13 @@ def ocr_unavailable_reason() -> str:
     if not tesseract_executable():
         return (
             "OCR needs Tesseract, which is not installed. Install it (for example with "
-            "'winget install UB-Mannheim.TesseractOCR'), then add the Tamil/Hindi language "
-            "data and restart the backend."
+            "'winget install UB-Mannheim.TesseractOCR'), then run "
+            "'backend/scripts/install_ocr_languages.ps1' and restart the backend."
         )
-    if not available_languages():
+    if not set(LANGUAGE_CODES.values()).intersection(available_languages()):
         return (
-            "OCR is installed but has no language data. Add the Tesseract traineddata files "
-            "for the document's language (eng, tam, hin) and restart the backend."
+            "OCR is installed but has no language data for a supported language. Run "
+            "'backend/scripts/install_ocr_languages.ps1' and restart the backend."
         )
     return "OCR is not available. Install Tesseract with English, Tamil, and Hindi data."
 
@@ -143,7 +143,7 @@ def selected_languages(language_code: str | None = None) -> list[str]:
     if language_code and language_code in LANGUAGE_CODES:
         preferred = LANGUAGE_CODES[language_code]
         if preferred in installed:
-            return [preferred]
+            return [preferred] + (["eng"] if preferred != "eng" and "eng" in installed else [])
     configured = [
         item.strip()
         for item in os.getenv("OCR_LANGUAGES", "").replace(",", "+").split("+")
@@ -243,7 +243,8 @@ def pdf_text_with_ocr(data: bytes, language_code: str | None = None) -> str:
                 break
             if parts[index]:
                 continue
-            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+            scale = 300 / 72
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
             parts[index] = ocr_image(
                 pixmap.tobytes("png"),
                 media_type="image/png",
@@ -254,7 +255,7 @@ def pdf_text_with_ocr(data: bytes, language_code: str | None = None) -> str:
         document.close()
 
 
-def image_text_with_ocr(data: bytes) -> str:
+def image_text_with_ocr(data: bytes, language_code: str | None = None) -> str:
     """OCR an uploaded image while validating it with Pillow first."""
     from PIL import Image, UnidentifiedImageError
 
@@ -275,4 +276,4 @@ def image_text_with_ocr(data: bytes) -> str:
     }.get(image_format or "")
     if not media_type:
         raise HTTPException(415, "OCR supports PNG, JPEG, and WebP images.")
-    return ocr_image(data, media_type=media_type)
+    return ocr_image(data, media_type=media_type, language_code=language_code)

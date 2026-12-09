@@ -14,6 +14,10 @@ from ..activity import record_activity
 from ..models import Document, DocumentShare, SignatureRequest, PdfAnnotationSet
 from ..security import current_user
 from ..storage_service import upload_document, read_document, delete_document
+from ..rag_service import ensure_document_index, source_key_for_document, delete_index
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
@@ -71,6 +75,22 @@ async def upload(
         },
         file_name=name,
     )
+
+    # Best-effort RAG indexing (embeddings) so document Q&A can retrieve relevant chunks.
+    try:
+        from .ai import extract_text
+        text = extract_text(name, bytes(content))
+        if text.strip():
+            await ensure_document_index(
+                db,
+                document_id=d.id,
+                owner_id=u.id,
+                source_type="document",
+                source_key=source_key_for_document(stored),
+                text=text,
+            )
+    except Exception as e:
+        logger.info("Document uploaded but embedding index not created yet: %s", e)
 
     return {
         "id": d.id,
@@ -130,9 +150,14 @@ def delete(
 
     document_id = d.id
     deleted_name = d.original_name
+    stored_name = d.stored_name
     db.query(DocumentShare).filter_by(document_id=document_id).delete()
     db.query(SignatureRequest).filter_by(document_id=document_id).delete()
     db.query(PdfAnnotationSet).filter_by(document_id=document_id).delete()
+    try:
+        delete_index(db, owner_id=u.id, source_type="document", source_key=source_key_for_document(stored_name))
+    except Exception:
+        pass
     db.delete(d)
     db.commit()
 

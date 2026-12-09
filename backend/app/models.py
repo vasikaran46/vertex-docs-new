@@ -148,3 +148,22 @@ class PdfAnnotationSet(Base):
     owner_id:Mapped[int]=mapped_column(ForeignKey("users.id"),index=True)
     annotations:Mapped[list]=mapped_column(JSON,default=list)
     updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,onupdate=datetime.utcnow)
+
+class DocumentChunk(Base):
+    """Chunked document text + embedding for semantic retrieval (RAG)."""
+    __tablename__ = "document_chunks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    document_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    owner_id: Mapped[int] = mapped_column(Integer, index=True)
+    source_type: Mapped[str] = mapped_column(String(32), default="document")  # document | attachment
+    source_key: Mapped[str] = mapped_column(String(255), index=True)  # stored_name / attachment id
+    chunk_index: Mapped[int] = mapped_column(Integer, default=0)
+    text: Mapped[str] = mapped_column(Text)
+    # Stored as JSON list[float] for portability (SQLite/Postgres). Small local corpora only.
+    embedding: Mapped[list] = mapped_column(JSON, default=list)
+    embedding_model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("ix_document_chunks_owner_source", "owner_id", "source_type", "source_key"),
+    )

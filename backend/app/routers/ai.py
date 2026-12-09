@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import base64
 import binascii
 import io
@@ -32,6 +32,7 @@ from ..conversion_service import (
 from ..database import get_db
 from ..activity import record_activity
 from ..doc_retrieval import extractive_answer, relevant_context
+from ..rag_service import build_rag_context, source_key_for_document
 from ..extractive_summary import summarize
 from ..humanizer import clean_model_output, humanize_local, looks_non_english
 from ..models import AssistantConversation, AssistantMessage, Document
@@ -341,7 +342,24 @@ def env_file_values() -> dict[str, str]:
 
 
 def llm_setting(name: str, default: str = "") -> str:
-    return env_file_values().get(name) or os.getenv(name, default).strip() or default
+    value = env_file_values().get(name) or os.getenv(name, "").strip()
+    if value:
+        return value
+    # Ollama-friendly fallbacks so OLLAMA_* config works without breaking LLM_*.
+    if name == "LLM_BASE_URL":
+        ollama = (env_file_values().get("OLLAMA_BASE_URL") or os.getenv("OLLAMA_BASE_URL", "")).strip().rstrip("/")
+        if ollama:
+            return ollama + ("" if ollama.endswith("/v1") else "/v1")
+    if name == "LLM_MODEL":
+        ollama_model = (env_file_values().get("OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL", "")).strip()
+        if ollama_model:
+            return ollama_model
+    if name == "LLM_API_KEY":
+        ollama = (env_file_values().get("OLLAMA_BASE_URL") or os.getenv("OLLAMA_BASE_URL", "")).strip()
+        provider = (env_file_values().get("LLM_PROVIDER") or os.getenv("LLM_PROVIDER", "")).strip().lower()
+        if ollama or provider == "ollama":
+            return "ollama"
+    return default
 
 
 def provider_error_detail(response: httpx.Response, model: str) -> str:
@@ -1022,18 +1040,40 @@ async def chat_with_document(
     db: Session = Depends(get_db),
     u = Depends(current_user),
 ):
-    text = await owned_document_text_async(doc_id, db, u)
+    item = db.query(Document).filter_by(id=doc_id, owner_id=u.id).first()
+    if not item:
+        raise HTTPException(404, "Document not found")
+    text = await asyncio.to_thread(_load_document_text, item.stored_name, item.original_name)
     language = (
         "Tanglish (spoken Tamil in Latin letters mixed with common English words)"
         if x.language == "tanglish"
         else LANGUAGE_NAMES[x.language]
     )
-    # Only the passages relevant to this question go to the model: smaller prompt = much faster answers.
-    context = await asyncio.to_thread(relevant_context, text, x.message)
+    # Prefer semantic RAG (BGE-M3 embeddings) for relevant context; fall back to lexical retrieval.
+    context, rag_meta = await build_rag_context(
+        db,
+        document_id=item.id,
+        owner_id=u.id,
+        source_type="document",
+        source_key=source_key_for_document(item.stored_name),
+        text=text,
+        question=x.message,
+        top_k=5,
+        budget=6000,
+    )
+    if not context:
+        context = await asyncio.to_thread(relevant_context, text, x.message)
+        rag_meta = {"engine": "lexical", "indexed_chunks": 0, "retrieved_chunks": 0}
     msgs = [
         {
             "role": "system",
-            "content": f"You are Vertex Assistant. Answer the user's questions accurately using the selected document context only. CRITICAL: You must write your ENTIRE reply ONLY in {language}. Do not reply in English unless {language} is English. Every sentence, greeting, explanation, and conclusion must strictly be in {language}. Use clean Markdown formatting and keep answers focused. If the answer is not in the document, say so in {language} instead of guessing.",
+            "content": (
+                f"You are Vertex Assistant. Answer the user's question using ONLY the provided document context. "
+                f"CRITICAL: You must write your ENTIRE reply ONLY in {language}. Do not reply in English unless {language} is English. "
+                f"Every sentence, greeting, explanation, and conclusion must strictly be in {language}. "
+                f"Use clean Markdown formatting and keep answers focused. "
+                f"If the answer is not in the document context, say so clearly in {language} instead of guessing."
+            ),
         },
         {"role": "system", "content": "Selected document context (most relevant passages):\n" + context},
     ]
@@ -1054,8 +1094,8 @@ async def chat_with_document(
             "_The AI model is not available right now, so here are the most relevant lines from your document:_\n\n"
             + extract
         )
-    record_activity(u.id, "assistant.document_chat", "document", doc_id, {"language": x.language})
-    return {"reply": reply, "engine": engine}
+    record_activity(u.id, "assistant.document_chat", "document", doc_id, {"language": x.language, "retrieval": rag_meta.get("engine")})
+    return {"reply": reply, "engine": engine, "retrieval": rag_meta}
 
 
 @router.post("/question-generator")
@@ -1214,4 +1254,6 @@ async def translate_file(
     result["original_text"] = text
     result["detected_source_language"] = detect_document_language(text)
     return result
+
+
 

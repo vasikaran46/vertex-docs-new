@@ -1802,6 +1802,11 @@
    Live Waveform & Audio Indicators
    ========================================================================= */
 
+@keyframes wavePulse {
+  0% { transform: scaleY(0.3); }
+  100% { transform: scaleY(1); }
+}
+
 .voice-waveform {
   display: inline-flex;
   align-items: center;
@@ -1822,36 +1827,6 @@
 .wave-bar:nth-child(3) { animation-delay: 0.4s; height: 60%; }
 .wave-bar:nth-child(4) { animation-delay: 0.1s; height: 100%; }
 
-@keyframes wavePulse {
-  0% { transform: scaleY(0.3); }
-  100% { transform: scaleY(1); }
-}
-
-.speaking-wave {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 12px;
-  margin-right: 4px;
-}
-
-.speaking-wave span {
-  width: 2px;
-  height: 100%;
-  background: var(--accent, #ec4899);
-  border-radius: 2px;
-  animation: wavePulse 0.5s ease-in-out infinite alternate;
-}
-
-.speaking-wave span:nth-child(1) { animation-delay: 0s; height: 40%; }
-.speaking-wave span:nth-child(2) { animation-delay: 0.15s; height: 100%; }
-.speaking-wave span:nth-child(3) { animation-delay: 0.3s; height: 60%; }
-
-.chat-action-btn.speaking-active {
-  color: var(--accent, #ec4899);
-  border-color: rgba(244, 114, 182, 0.4);
-}
-
 /* =========================================================================
    Button Interactivity & Layout Safety
    ========================================================================= */
@@ -1860,21 +1835,18 @@
 .assistant-chip-btn,
 .send-button,
 .assistant-attachment-row button,
-.chat-stop-btn,
-.chat-speak-button {
+.chat-stop-btn {
   transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease !important;
 }
 
 .chat-action-btn:hover,
-.assistant-chip-btn:hover,
-.chat-speak-button:hover {
+.assistant-chip-btn:hover {
   transform: translateY(-1.5px);
 }
 
 .chat-action-btn:active,
 .assistant-chip-btn:active,
-.send-button:active,
-.chat-speak-button:active {
+.send-button:active {
   transform: scale(0.96);
 }
 

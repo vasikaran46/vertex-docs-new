@@ -5192,7 +5192,6 @@ export default function App() {
             languages={languages}
             onLanguageChange={(lang) => void savePreferences({ language: lang })}
             onClose={() => setChatOpen(false)}
-            speakText={speakText}
             isListening={isListening}
             startVoiceInput={startVoiceInput}
             voiceFeedback={voiceFeedback}

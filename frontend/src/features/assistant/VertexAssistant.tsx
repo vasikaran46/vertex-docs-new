@@ -10,7 +10,6 @@ import {
   Check,
   UploadCloud,
   FileText,
-  Volume2,
   Send,
   Mic,
   Copy,
@@ -124,7 +123,6 @@ interface VertexAssistantProps {
   languages: [string, string][];
   onLanguageChange: (lang: string) => void;
   onClose: () => void;
-  speakText: (text: string, lang?: string) => void;
   isListening: boolean;
   startVoiceInput: (onResult: (text: string) => void) => void;
   voiceFeedback: string;
@@ -161,7 +159,6 @@ export function VertexAssistant({
   languages,
   onLanguageChange,
   onClose,
-  speakText,
   isListening,
   startVoiceInput,
   voiceFeedback,
@@ -233,7 +230,6 @@ export function VertexAssistant({
 
   // Feedback states
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
-  const [speakingMsgIndex, setSpeakingMsgIndex] = useState<number | null>(null);
 
   // Window sizing & maximize state
   const [windowSize, setWindowSize] = useState(getInitialWindowSize);
@@ -1135,15 +1131,6 @@ export function VertexAssistant({
     }
   };
 
-  const handleSpeakMessage = (text: string, index: number) => {
-    setSpeakingMsgIndex(index);
-    speakText(text, language);
-    const approxDuration = Math.min(10000, Math.max(2500, text.length * 60));
-    setTimeout(() => {
-      setSpeakingMsgIndex((cur) => (cur === index ? null : cur));
-    }, approxDuration);
-  };
-
   const handleStopGeneration = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -1994,17 +1981,6 @@ export function VertexAssistant({
                         </button>
                       </div>
 
-                      <button
-                        className="chat-speak-button"
-                        style={{ marginTop: 14 }}
-                        onClick={() =>
-                          speakText(
-                            'Hello! I am your Vertex assistant. Ask a question, type slash for commands, or attach a document.'
-                          )
-                        }
-                      >
-                        <Volume2 size={14} /> Listen
-                      </button>
                       {!token && (
                         <small style={{ display: 'block', marginTop: 8 }}>
                           Sign in to chat and keep your private chat history.
@@ -2082,20 +2058,6 @@ export function VertexAssistant({
                             >
                               {copiedIndex === index ? <Check size={13} /> : <Copy size={13} />}
                               {copiedIndex === index ? 'Copied' : 'Copy'}
-                            </button>
-                            <button
-                              className={`chat-action-btn ${speakingMsgIndex === index ? 'speaking-active' : ''}`}
-                              onClick={() => handleSpeakMessage(message.text, index)}
-                              title="Listen aloud"
-                            >
-                              {speakingMsgIndex === index ? (
-                                <span className="speaking-wave" aria-hidden="true">
-                                  <span /><span /><span />
-                                </span>
-                              ) : (
-                                <Volume2 size={13} />
-                              )}
-                              {speakingMsgIndex === index ? 'Playing' : 'Listen'}
                             </button>
                             {index === messages.length - 1 && !busy && (
                               <button

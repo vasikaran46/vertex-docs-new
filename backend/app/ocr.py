@@ -34,6 +34,11 @@ LANGUAGE_CODES = {
     "de": "deu",
     "es": "spa",
     "ja": "jpn",
+    "mr": "mar",
+    "gu": "guj",
+    "pa": "pan",
+    "or": "ori",
+    "as": "asm",
 }
 DEFAULT_LANGUAGES = ("eng", "tam", "hin")
 OCR_TIMEOUT_SECONDS = 120

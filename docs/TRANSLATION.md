@@ -1,3 +1,5 @@
+> **Current setup (offline):** translation runs only on local engines — IndicTrans2 (WSL service, `INDICTRANS_URL`) for English→Indian languages and Tanglish, and the local Qwen model via Ollama for other directions. The Google / online providers described below were removed. See the README for setup.
+
 # Translation, Humanizer and AI setup
 
 ## Why translation said "not translating"

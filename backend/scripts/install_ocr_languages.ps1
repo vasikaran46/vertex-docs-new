@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$languages = @('eng', 'tam', 'hin', 'mal', 'tel', 'kan', 'ben', 'san', 'fra', 'deu', 'spa', 'jpn')
+$languages = @('eng', 'tam', 'hin', 'mal', 'tel', 'kan', 'ben', 'mar', 'guj', 'pan', 'ori', 'asm', 'san', 'fra', 'deu', 'spa', 'jpn')
 $tessdata = Join-Path $env:LOCALAPPDATA 'VertexOCR\tessdata'
 $tesseractCommand = Get-Command tesseract -ErrorAction SilentlyContinue
 $tesseract = if ($tesseractCommand) { $tesseractCommand.Source } else { $null }

@@ -36,3 +36,9 @@ frontend/src/App.backup.txt
 
 # Temporary backup files
 *.backup
+
+# Locally downloaded AI models (Whisper etc.) - fetched by scripts/setup.ps1, never committed
+backend/models/
+
+# Local Claude Code / editor tooling
+.claude/

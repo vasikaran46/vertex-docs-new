@@ -61,6 +61,8 @@ class ChatMessage(Base):
     language: Mapped[str | None] = mapped_column(String(50), nullable=True)
     document_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attachment_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Sources, retrieval stats, translation engine etc. (persisted so citations survive restarts)
+    meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 class ActivityLog(Base):
@@ -158,6 +160,8 @@ class DocumentChunk(Base):
     source_type: Mapped[str] = mapped_column(String(32), default="document")  # document | attachment
     source_key: Mapped[str] = mapped_column(String(255), index=True)  # stored_name / attachment id
     chunk_index: Mapped[int] = mapped_column(Integer, default=0)
+    page: Mapped[int | None] = mapped_column(Integer, nullable=True)  # page / slide / sheet number
+    section: Mapped[str | None] = mapped_column(String(255), nullable=True)  # filename / sheet / heading label
     text: Mapped[str] = mapped_column(Text)
     # Stored as JSON list[float] for portability (SQLite/Postgres). Small local corpora only.
     embedding: Mapped[list] = mapped_column(JSON, default=list)

@@ -33,6 +33,8 @@ import { EditorToolbar } from './features/pdf-studio/EditorToolbar';
 import { applyBlockCss, applyListStyle, clickAndType, ensureBlocks, EDITOR_CSS, tableHtml, transformCase, type ListStyleOption } from './features/pdf-studio/richText';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+// Offline mode (default): no browser cloud speech services and no Supabase.
+const OFFLINE_MODE = (import.meta.env.VITE_OFFLINE_MODE ?? 'true').trim().toLowerCase() !== 'false';
 const AI_READABLE_EXTENSIONS = [
   'pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'html', 'htm', 'txt', 'md', 'rtf',
   'hwp', 'zip', 'odt', 'ods', 'odp', 'pages', 'csv', 'epub', 'jpg', 'jpeg', 'png', 'webp',
@@ -175,7 +177,7 @@ declare global {
 }
 
 const speechLocales: Record<string, string> = {
-  en: 'en-US', ta: 'ta-IN', tanglish: 'ta-IN', hi: 'hi-IN', ml: 'ml-IN',
+  en: 'en-US', ta: 'ta-IN', tanglish: 'ta-IN', hi: 'hi-IN', ml: 'ml-IN', mr: 'mr-IN', gu: 'gu-IN', pa: 'pa-IN', or: 'or-IN', as: 'as-IN',
   te: 'te-IN', kn: 'kn-IN', ja: 'ja-JP', de: 'de-DE', sa: 'sa-IN',
   bn: 'bn-IN', fr: 'fr-FR', es: 'es-ES',
 };
@@ -637,6 +639,7 @@ export default function App() {
   const [languageCheck, setLanguageCheck] = useState<{ busy: boolean; message: string; items: { code: string; name: string; status: string; detail: string }[] }>({ busy: false, message: '', items: [] });
   const signToken = useMemo(() => new URLSearchParams(window.location.search).get('sign'), []);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
   const [pdfAction, setPdfAction] = useState<PdfAction>('info');
   const [pdfFiles, setPdfFiles] = useState<File[]>([]);
   const [pdfPages, setPdfPages] = useState('');
@@ -1616,18 +1619,75 @@ export default function App() {
       setVoiceFeedback('Speech playback is not supported in this browser.');
       return;
     }
+    const locale = speechLocales[languageCode] ?? 'en-US';
+    const prefix = locale.split('-')[0].toLowerCase();
+    // Offline mode: only voices installed on this device (localService). Browser "online"
+    // voices would send the text to a cloud speech service.
+    const voices = window.speechSynthesis.getVoices().filter((voice) => !OFFLINE_MODE || voice.localService);
+    const voice = voices.find((item) => item.lang.toLowerCase() === locale.toLowerCase())
+      ?? voices.find((item) => item.lang.toLowerCase().startsWith(prefix));
+    if (!voice) {
+      setVoiceFeedback(`No offline ${locale} voice is installed on this device. Add one in Windows Settings → Time & language → Speech.`);
+      return;
+    }
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = speechLocales[languageCode] ?? 'en-US';
+    const utterance = new SpeechSynthesisUtterance(text.replace(/\[(\d+)\]/g, '').replace(/[*_#`>]/g, ''));
+    utterance.voice = voice;
+    utterance.lang = voice.lang;
     utterance.onstart = () => { setIsSpeaking(true); setVoiceFeedback(''); };
     utterance.onend = () => setIsSpeaking(false);
     utterance.onerror = () => { setIsSpeaking(false); setVoiceFeedback('Speech playback could not start. Check the voices available on this device.'); };
     window.speechSynthesis.speak(utterance);
   }
 
+  async function transcribeLocally(blob: Blob, onText: (text: string) => void) {
+    setVoiceFeedback('Transcribing on this computer…');
+    try {
+      const form = new FormData();
+      form.append('file', blob, blob.type.includes('ogg') ? 'voice.ogg' : 'voice.webm');
+      form.append('language', language);
+      const response = await fetch(`${API}/api/local-ai/transcribe`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form });
+      if (!response.ok) throw new Error(await responseError(response));
+      const result = await response.json() as { text: string };
+      if (result.text.trim()) {
+        onText(result.text.trim());
+        setVoiceFeedback('');
+      } else {
+        setVoiceFeedback('No speech was recognised. Try again a little closer to the microphone.');
+      }
+    } catch (error) {
+      setVoiceFeedback(error instanceof Error ? error.message : 'Voice input failed.');
+    }
+  }
+
   function startVoiceInput(onText: (text: string) => void) {
     if (isListening) {
-      recognitionRef.current?.stop();
+      if (recorderRef.current) recorderRef.current.stop();
+      else recognitionRef.current?.stop();
+      return;
+    }
+    if (OFFLINE_MODE) {
+      // Record in the browser; transcribe with the local Whisper model on the backend.
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        setVoiceFeedback('Audio recording is not supported in this browser. You can still type your message.');
+        return;
+      }
+      navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+        const recorder = new MediaRecorder(stream);
+        const chunks: Blob[] = [];
+        recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+        recorder.onstop = () => {
+          stream.getTracks().forEach((track) => track.stop());
+          recorderRef.current = null;
+          setIsListening(false);
+          if (chunks.length) void transcribeLocally(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }), onText);
+        };
+        recorderRef.current = recorder;
+        recorder.start();
+        setIsListening(true);
+        setVoiceFeedback('Listening… press the microphone again to stop.');
+        window.setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, 60000);
+      }).catch(() => setVoiceFeedback('Allow microphone access in your browser to use voice input.'));
       return;
     }
     const SpeechRecognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import logging
 import os
 from datetime import datetime
@@ -21,6 +22,9 @@ from ..schemas import ChatSessionCreate, ChatSessionRename, ChatMessageCreate, C
 from ..security import current_user
 from ..storage_service import read_document
 from .attachments import (
+    delete_attachment,
+    public_attachment,
+    unlink_attachment_from_session,
     ingest_attachment,
     get_attachment,
     get_attachment_bytes,
@@ -31,6 +35,9 @@ from .attachments import (
     summarize_document_map_reduce,
 )
 from .config import get_llm_config, get_fallback_models
+from .rag_chat import run_chat, sse
+from .. import language_service, local_llm
+from ..rag_service import delete_attachment_index, index_attachment
 from .convert import get_conversion_options
 from .tools import (
     CHATBOT_TOOL_SCHEMAS,
@@ -51,59 +58,16 @@ async def _empty_lines():
 
 @router.get("/health")
 async def chat_health():
-    """
-    Checks if an LLM key is configured and performs a lightweight test call.
-    Returns { "ok": True/False, "provider": provider, "model": model }.
-    """
-    cfg = get_llm_config()
-    if not cfg["is_configured"]:
-        return {
-            "ok": False,
-            "provider": cfg["provider"],
-            "model": cfg["model"],
-            "error": "AI API key is missing. Set LLM_API_KEY (or GROQ_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY) in backend/.env",
-        }
+    """Real check of the local chat model (Ollama + Qwen). No cloud providers are used."""
+    from ..routers.models_health import collect_health
 
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(
-                cfg["base_url"] + "/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {cfg['key']}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": cfg["model"],
-                    "messages": [{"role": "user", "content": "ping"}],
-                    "max_tokens": 5,
-                },
-            )
-            if resp.status_code == 200:
-                return {
-                    "ok": True,
-                    "provider": cfg["provider"],
-                    "model": cfg["model"],
-                }
-            if resp.status_code in (401, 403):
-                return {
-                    "ok": False,
-                    "provider": cfg["provider"],
-                    "model": cfg["model"],
-                    "error": f"AI provider rejected the API key (HTTP {resp.status_code}). Check your key in backend/.env.",
-                }
-            return {
-                "ok": False,
-                "provider": cfg["provider"],
-                "model": cfg["model"],
-                "error": f"Provider HTTP {resp.status_code}: {resp.text[:120]}",
-            }
-    except Exception as e:
-        return {
-            "ok": False,
-            "provider": cfg["provider"],
-            "model": cfg["model"],
-            "error": f"Could not connect to AI provider: {str(e)}",
-        }
+    report = await collect_health(deep=False)
+    comps = report["components"]
+    ok = comps["ollama"]["available"] and comps["qwen"]["available"]
+    out = {"ok": ok, "provider": "ollama", "model": comps["qwen"]["model"]}
+    if not ok:
+        out["error"] = comps["qwen"].get("detail") or comps["ollama"].get("detail")
+    return out
 
 
 async def llm_chat(
@@ -189,12 +153,13 @@ def _record_conversion_artifacts(user_id: int, artifacts: list[dict[str, Any]]) 
 class ChatMessageIn(BaseModel):
     text: str = Field(default="", max_length=12000)
     attachment_ids: list[str] = Field(default_factory=list)
-    language: Literal["en", "ta", "hi", "ml", "te", "kn", "ja", "de", "sa", "bn", "fr", "es", "tanglish"] = "en"
+    language: str = "en"  # any code in language_service.LANGUAGES, or "auto"
     conversation_id: int | None = None
     session_id: int | None = None
     action: str | None = None
     target_format: str | None = None
     stream: bool = True
+    regenerate: bool = False
 
 
 class RenameConversationIn(BaseModel):
@@ -464,52 +429,134 @@ def delete_conversation(conversation_id: int, db: Session = Depends(get_db), u =
     return {"success": True}
 
 
+async def _index_and_describe(record_public: dict[str, Any], owner_id: int, db: Session) -> dict[str, Any]:
+    """Embed a freshly extracted attachment with BGE-M3 so it is searchable immediately."""
+    record = get_attachment(record_public["id"], owner_id)
+    if record.get("status") in ("extracted", "processing", "indexing", "failed") or (
+        record.get("status") == "ready" and record_public.get("duplicate")
+    ):
+        try:
+            await index_attachment(db, record)
+        except local_llm.LocalModelError as error:
+            record = get_attachment(record_public["id"], owner_id)
+            out = public_attachment(record)
+            out["duplicate"] = record_public.get("duplicate", False)
+            out["error"] = f"Saved, but not searchable yet: {error}"
+            return out
+    out = public_attachment(get_attachment(record_public["id"], owner_id))
+    out["duplicate"] = record_public.get("duplicate", False)
+    return out
+
+
 @router.post("/attachments")
 async def upload_attachment(
     file: UploadFile = File(...),
     conversation_id: int | None = Form(None),
+    language: str | None = Form(None),
+    db: Session = Depends(get_db),
     u = Depends(current_user),
 ):
     limit = int(os.getenv("MAX_UPLOAD_MB", "50")) * 1024 * 1024
     content = await file.read(limit + 1)
     if len(content) > limit:
         raise HTTPException(413, "Files must be 50 MB or smaller.")
-    record = ingest_attachment(
+    if conversation_id is not None:
+        _get_owned_session(conversation_id, db, u.id)
+    record = await run_in_threadpool(
+        ingest_attachment,
         filename=file.filename or "attachment",
         content=content,
         content_type=file.content_type or "application/octet-stream",
         owner_id=u.id,
         conversation_id=conversation_id,
+        language_code=language if language in language_service.LANGUAGES else None,
     )
-    return record
+    return await _index_and_describe(record, u.id, db)
 
 
 @router.post("/attachments/from-document")
-def attach_from_workspace_document(
+async def attach_from_workspace_document(
     payload: AttachFromDocumentIn,
     db: Session = Depends(get_db),
     u = Depends(current_user),
 ):
-    """
-    Attach an existing stored document from the user's workspace to the chatbot.
-    """
+    """Attach an existing stored document from the user's workspace to the chatbot."""
     doc = db.query(Document).filter_by(id=payload.document_id, owner_id=u.id).first()
     if not doc:
         raise HTTPException(404, "Document not found in your workspace.")
-
     try:
         content = read_document(doc.stored_name)
     except Exception as e:
         raise HTTPException(404, f"Could not read document from storage: {e}")
-
-    record = ingest_attachment(
+    session_id = payload.session_id or payload.conversation_id
+    if session_id is not None:
+        _get_owned_session(session_id, db, u.id)
+    record = await run_in_threadpool(
+        ingest_attachment,
         filename=doc.original_name,
         content=content,
         content_type=doc.content_type or "application/octet-stream",
         owner_id=u.id,
-        conversation_id=payload.conversation_id,
+        conversation_id=session_id,
     )
-    return record
+    return await _index_and_describe(record, u.id, db)
+
+
+@router.get("/attachments")
+def list_my_attachments(u = Depends(current_user)):
+    """All documents the user has given to the assistant (document management)."""
+    from .attachments import _load_meta_db
+
+    items = [public_attachment(r) | {"session_ids": r.get("session_ids", [])} for r in _load_meta_db().values() if r.get("owner_id") == u.id]
+    items.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+    return items
+
+
+@router.get("/sessions/{session_id}/attachments")
+def list_session_attachments(session_id: int, db: Session = Depends(get_db), u = Depends(current_user)):
+    _get_owned_session(session_id, db, u.id)
+    return [public_attachment(r) for r in get_conversation_attachments(session_id, u.id)]
+
+
+@router.delete("/sessions/{session_id}/attachments/{attachment_id}")
+def detach_attachment(session_id: int, attachment_id: str, db: Session = Depends(get_db), u = Depends(current_user)):
+    _get_owned_session(session_id, db, u.id)
+    unlink_attachment_from_session(attachment_id, session_id, u.id)
+    return {"status": "ok"}
+
+
+@router.delete("/attachments/{attachment_id}")
+def remove_attachment(attachment_id: str, db: Session = Depends(get_db), u = Depends(current_user)):
+    """Delete the file, its extracted text and its vector index."""
+    delete_attachment(attachment_id, u.id)
+    removed = delete_attachment_index(db, u.id, attachment_id)
+    return {"status": "ok", "deleted_chunks": removed}
+
+
+@router.post("/attachments/{attachment_id}/reindex")
+async def reindex_attachment(attachment_id: str, db: Session = Depends(get_db), u = Depends(current_user)):
+    """Re-extract (incl. OCR) and re-embed an attachment."""
+    from .attachments import STORE_DIR, extract_structured, segments_to_text, update_attachment
+
+    record = get_attachment(attachment_id, u.id)
+    path = STORE_DIR / f"{attachment_id}_{record['filename']}"
+    if not path.is_file():
+        raise HTTPException(404, "Attachment file missing from storage.")
+    result = await run_in_threadpool(extract_structured, record["filename"], path.read_bytes())
+    update_attachment(
+        attachment_id,
+        segments=result["segments"], tables=result["tables"], page_count=result["page_count"],
+        ocr_pages=result["ocr_pages"], warnings=result["warnings"], extracted_text=segments_to_text(result["segments"]),
+        status="extracted" if result["segments"] else "empty",
+        error=None if result["segments"] else "No readable text was found in this file.",
+    )
+    record = get_attachment(attachment_id, u.id)
+    if record["status"] == "extracted":
+        try:
+            await index_attachment(db, record, force=True)
+        except local_llm.LocalModelError as error:
+            raise HTTPException(503, f"Re-indexing failed: {error}") from error
+    return public_attachment(get_attachment(attachment_id, u.id))
 
 
 @router.get("/attachments/{attachment_id}")
@@ -525,6 +572,9 @@ def get_attachment_info(attachment_id: str, u = Depends(current_user)):
         "is_scanned": record.get("is_scanned", False),
         "char_count": len(record.get("extracted_text", "")),
         "created_at": record.get("created_at"),
+        "status": record.get("status", "ready"),
+        "page_count": record.get("page_count"),
+        "table_count": len(record.get("tables") or []),
     }
 
 
@@ -563,11 +613,12 @@ async def convert_attachment_direct(
     approximate = res.get("approximate", False)
 
     if conversation_id:
-        conv = _get_owned_conversation(conversation_id, db, u.id)
+        # The chat UI sends its ChatSession id; save the result there so it survives a reload.
+        session = _get_owned_session(conversation_id, db, u.id)
         note_text = "\n*Note: Layout is approximate - review the result.*" if approximate else ""
         reply_text = f"Your {target_format.upper()} conversion of **{artifact['filename']}** is ready!{note_text}\n\n[DOWNLOAD_CARD:{json.dumps(artifact)}]"
-        db.add(AssistantMessage(conversation_id=conv.id, role="assistant", content=reply_text))
-        conv.updated_at = datetime.utcnow()
+        db.add(ChatMessage(session_id=session.id, role="assistant", content=reply_text))
+        session.updated_at = datetime.utcnow()
         db.commit()
 
     record_activity(
@@ -605,36 +656,26 @@ async def send_chat_message(
     """
     Primary chatbot message endpoint (available at both /api/chat and /api/chat/message):
     1. Deterministic fast-path conversion (no LLM risk).
-    2. Document summarization (map-reduce for long files).
-    3. LLM completion with document context and tool calling.
+    2. Offline RAG pipeline: BGE-M3 retrieval over all documents in the chat, Qwen 2.5 streaming,
+       IndicTrans2 / Tanglish translation, cited sources (see rag_chat.py).
     """
+    if payload.language != "auto" and payload.language not in language_service.LANGUAGES:
+        raise HTTPException(422, f"Unsupported language '{payload.language}'. Use one of: auto, {', '.join(language_service.LANGUAGES)}.")
+
     # 1. Ensure chat session exists
     target_id = payload.session_id or payload.conversation_id
     user_text = payload.text.strip()
-    auto_title = (user_text.split("\n")[0][:40].strip() if user_text else "New chat") or "New chat"
+    auto_title = (user_text.split("\n")[0][:60].strip() if user_text else "New chat") or "New chat"
 
-    if target_id:
-        session = db.query(ChatSession).filter_by(id=target_id, user_id=u.id).first()
-        if not session:
-            conv = db.query(AssistantConversation).filter_by(id=target_id, owner_id=u.id).first()
-            if not conv:
-                session = ChatSession(user_id=u.id, title=auto_title)
-            else:
-                session = ChatSession(user_id=u.id, title=conv.title)
-            db.add(session)
-            db.flush()
-    else:
+    session = db.query(ChatSession).filter_by(id=target_id, user_id=u.id).first() if target_id else None
+    if not session:
         session = ChatSession(user_id=u.id, title=auto_title)
         db.add(session)
         db.flush()
-
     sess_id = session.id
     sess_title = str(session.title or "Chat")
 
-    # Mirror to legacy AssistantConversation for backwards compatibility.
-    # NEVER force id=sess_id: the auto-increment IDs of the two tables are independent
-    # and an explicit-ID INSERT causes UNIQUE constraint failures when that ID was
-    # already issued to a different conversation.
+    # Legacy AssistantConversation mirror (kept for the older /api/chat/conversations endpoints).
     conv = db.query(AssistantConversation).filter_by(owner_id=u.id, title=sess_title).first()
     if not conv:
         conv = AssistantConversation(owner_id=u.id, title=sess_title)
@@ -643,34 +684,40 @@ async def send_chat_message(
     conv_id = conv.id
     conv_title = sess_title
 
-    # Save user message BEFORE calling conversion or LLM
-    user_chat_msg = ChatMessage(session_id=sess_id, role="user", content=user_text or "Request", language=payload.language)
-    db.add(user_chat_msg)
-    db.add(AssistantMessage(conversation_id=conv_id, role="user", content=user_text or "Request"))
-    session.updated_at = datetime.utcnow()
-    conv.updated_at = datetime.utcnow()
-    db.commit()
+    user_msg_id: int | None = None
+    if payload.regenerate:
+        # Regenerate: drop the last assistant answer and answer the last user message again.
+        last_user = (
+            db.query(ChatMessage).filter_by(session_id=sess_id, role="user")
+            .order_by(desc(ChatMessage.created_at), desc(ChatMessage.id)).first()
+        )
+        if not last_user:
+            raise HTTPException(400, "Nothing to regenerate in this chat.")
+        db.query(ChatMessage).filter(
+            ChatMessage.session_id == sess_id, ChatMessage.role == "assistant", ChatMessage.id > last_user.id
+        ).delete(synchronize_session=False)
+        question_text = last_user.content
+        user_msg_id = last_user.id
+        db.commit()
+    else:
+        question_text = user_text or "Request"
+        user_chat_msg = ChatMessage(session_id=sess_id, role="user", content=question_text, language=payload.language)
+        db.add(user_chat_msg)
+        db.add(AssistantMessage(conversation_id=conv_id, role="user", content=question_text))
+        session.updated_at = datetime.utcnow()
+        conv.updated_at = datetime.utcnow()
+        db.commit()
+        user_msg_id = user_chat_msg.id
 
-    # 2. Link attachments to this conversation & session
+    # 2. Link attachments to this chat session (attachments belong to sessions, many-to-many).
     for att_id in payload.attachment_ids:
+        get_attachment(att_id, u.id)  # 404 if not owned
         link_attachment_to_conversation(att_id, sess_id, u.id)
-        if conv_id != sess_id:
-            link_attachment_to_conversation(att_id, conv_id, u.id)
-
     attachments = get_conversation_attachments(sess_id, u.id)
-    if not attachments and conv_id != sess_id:
-        attachments = get_conversation_attachments(conv_id, u.id)
-    if not attachments and payload.attachment_ids:
-        attachments = []
-        for att_id in payload.attachment_ids:
-            try:
-                attachments.append(get_attachment(att_id, u.id))
-            except Exception:
-                pass
 
     # 3. Deterministic Fast Path:
     # If action is 'convert' or user text matches conversion intent
-    fastpath = detect_fastpath_intent(payload.text)
+    fastpath = detect_fastpath_intent(question_text) if not payload.regenerate else None
     is_conversion_action = payload.action == "convert" or (fastpath and fastpath[0] == "convert")
 
     if is_conversion_action and attachments:
@@ -719,314 +766,60 @@ async def send_chat_message(
                 return StreamingResponse(stream_err(), media_type="text/event-stream")
             raise
 
-    # 4. Check LLM Configuration
+    # 4. Local model pipeline (RAG + multilingual), streamed.
     cfg = get_llm_config()
     if not cfg["is_configured"]:
-        raise HTTPException(503, "Add LLM_API_KEY (or GROQ_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY) to backend/.env")
+        raise HTTPException(503, cfg.get("error") or "Local Ollama server is not configured.")
 
-    base = cfg["base_url"]
-    key = cfg["key"]
-    model = cfg["model"]
-    temperature = cfg["temperature"]
-    timeout_sec = cfg["timeout"]
-
-    # 5. Summarization Request Handler
-    is_summarize = (
-        payload.action == "summarize"
-        or (fastpath and fastpath[0] == "summarize")
-        or payload.text.strip().lower().startswith(("/summarize", "summarize", "summarise"))
+    stream = run_chat(
+        user_id=u.id,
+        session_id=sess_id,
+        question=question_text,
+        requested_language=payload.language,
+        attachments=attachments,
+        user_message_id=user_msg_id,
+        action=payload.action,
     )
-
-    if is_summarize:
-        if attachments:
-            target_att = attachments[0]
-            if target_att.get("is_scanned") and (not target_att.get("extracted_text") or "OCR not available" in target_att.get("extracted_text", "")):
-                summary_reply = "OCR not available: this document appears to be a scanned image or contains no selectable text. Please upload a document with readable text or perform OCR before summarizing."
-            else:
-                raw_text = target_att.get("extracted_text", "").strip()
-                if not raw_text:
-                    summary_reply = f"The attached file **{target_att['filename']}** contains no extractable text to summarize."
-                else:
-                    try:
-                        async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                            summary_reply = await summarize_document_map_reduce(
-                                raw_text=raw_text,
-                                filename=target_att["filename"],
-                                language=payload.language,
-                                llm_caller=llm_chat,
-                                client=client,
-                                base=base,
-                                key=key,
-                                model=model,
-                            )
-                    except HTTPException as e:
-                        if payload.stream:
-                            async def stream_sum_err():
-                                yield f"data: {json.dumps({'error': e.detail, 'code': e.status_code})}\n\n"
-                            return StreamingResponse(stream_sum_err(), media_type="text/event-stream")
-                        raise
-        else:
-            # No attachment: check previous assistant message or pasted text
-            last_assistant_msg = (
-                db.query(AssistantMessage)
-                .filter_by(conversation_id=conv_id, role="assistant")
-                .order_by(desc(AssistantMessage.id))
-                .first()
-            )
-            clean_text = re.sub(r"^/?summar(?:ize|ise)\s*", "", payload.text, flags=re.IGNORECASE).strip()
-            if clean_text and len(clean_text) > 30:
-                try:
-                    async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                        summary_reply = await summarize_document_map_reduce(
-                            raw_text=clean_text,
-                            filename="Pasted Text",
-                            language=payload.language,
-                            llm_caller=llm_chat,
-                            client=client,
-                            base=base,
-                            key=key,
-                            model=model,
-                        )
-                except HTTPException as e:
-                    if payload.stream:
-                        async def stream_sum_err():
-                            yield f"data: {json.dumps({'error': e.detail, 'code': e.status_code})}\n\n"
-                        return StreamingResponse(stream_sum_err(), media_type="text/event-stream")
-                    raise
-            elif last_assistant_msg and last_assistant_msg.content:
-                try:
-                    async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                        summary_reply = await summarize_document_map_reduce(
-                            raw_text=last_assistant_msg.content,
-                            filename="Previous Message",
-                            language=payload.language,
-                            llm_caller=llm_chat,
-                            client=client,
-                            base=base,
-                            key=key,
-                            model=model,
-                        )
-                except HTTPException as e:
-                    if payload.stream:
-                        async def stream_sum_err():
-                            yield f"data: {json.dumps({'error': e.detail, 'code': e.status_code})}\n\n"
-                        return StreamingResponse(stream_sum_err(), media_type="text/event-stream")
-                    raise
-            else:
-                summary_reply = "Please attach a document or ask a question first to summarize."
-
-        db.add(ChatMessage(session_id=sess_id, role="assistant", content=summary_reply, language=payload.language))
-        db.add(AssistantMessage(conversation_id=conv_id, role="assistant", content=summary_reply))
-        session.updated_at = datetime.utcnow()
-        conv.updated_at = datetime.utcnow()
-        db.commit()
-
-        if payload.stream:
-            async def stream_summary():
-                yield f"data: {json.dumps({'token': summary_reply, 'delta': summary_reply})}\n\n"
-                yield f"data: {json.dumps({'done': True, 'reply': summary_reply, 'artifacts': [], 'session_id': sess_id, 'conversation_id': conv_id, 'title': conv_title})}\n\n"
-
-            return StreamingResponse(stream_summary(), media_type="text/event-stream")
-
-        return {
-            "text": summary_reply,
-            "reply": summary_reply,
-            "artifacts": [],
-            "session_id": sess_id,
-            "conversation_id": conv_id,
-            "title": conv_title,
-        }
-
-    # 6. Standard Conversational Prompt with Document Context & History
-    system_instruction = build_system_prompt(payload.language)
-    msgs: list[dict[str, Any]] = [{"role": "system", "content": system_instruction}]
-
-    # Load history (trimmed to last 10 messages for context budget, excluding current user message)
-    previous = (
-        db.query(ChatMessage)
-        .filter(ChatMessage.session_id == sess_id, ChatMessage.id != user_chat_msg.id)
-        .order_by(desc(ChatMessage.created_at), desc(ChatMessage.id))
-        .limit(10)
-        .all()
-    )
-    if previous:
-        msgs.extend({"role": item.role, "content": item.content} for item in reversed(previous))
-
-    # Format user prompt with injected document content
-    formatted_user_prompt, attached_names = format_chat_prompt(payload.text, attachments, query=payload.text)
-    msgs.append({"role": "user", "content": formatted_user_prompt})
-
-    user_text = payload.text
-
-    # Streaming mode
-    if payload.stream:
-        async def stream_generator():
-            artifacts_collected = []
-            reply_accumulator = []
-            try:
-                async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                    resp_data, model_used = await llm_chat(
-                        client, base, key, msgs, CHATBOT_TOOL_SCHEMAS, temperature=temperature, preferred_model=model
-                    )
-                    choice = resp_data["choices"][0]
-                    message = choice["message"]
-
-                    # Check if the model called a tool
-                    if message.get("tool_calls"):
-                        msgs.append(message)
-                        for tool_call in message["tool_calls"]:
-                            fn = tool_call["function"]
-                            t_name = fn["name"]
-                            try:
-                                t_args = json.loads(fn.get("arguments", "{}"))
-                            except Exception:
-                                t_args = {}
-
-                            # Inject attachment_id if missing and single attachment present
-                            if "attachment_id" not in t_args and attachments:
-                                t_args["attachment_id"] = attachments[0]["id"]
-
-                            with SessionLocal() as tool_db:
-                                try:
-                                    t_res, t_art = execute_tool_call(t_name, t_args, u.id, tool_db)
-                                    if t_art:
-                                        artifacts_collected.append(t_art)
-                                except HTTPException as te:
-                                    t_res = {"error": te.detail}
-
-                            msgs.append({
-                                "role": "tool",
-                                "tool_call_id": tool_call["id"],
-                                "content": json.dumps(t_res),
-                            })
-
-                        # Stream the final answer after tool execution
-                        provider_stream_completed = False
-                        async with client.stream(
-                            "POST",
-                            base + "/chat/completions",
-                            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                            json={"model": model_used, "messages": msgs, "stream": True, "temperature": temperature},
-                        ) as follow_up_resp:
-                            if follow_up_resp.status_code != 200:
-                                fallback_data, _ = await llm_chat(client, base, key, msgs, temperature=temperature, preferred_model=model)
-                                fallback_text = fallback_data["choices"][0]["message"].get("content") or ""
-                                reply_accumulator.append(fallback_text)
-                                yield f"data: {json.dumps({'token': fallback_text, 'delta': fallback_text})}\n\n"
-                                provider_stream_completed = True
-                            async for line in (follow_up_resp.aiter_lines() if follow_up_resp.status_code == 200 else _empty_lines()):
-                                if line.startswith("data: "):
-                                    raw = line[6:].strip()
-                                    if raw == "[DONE]":
-                                        provider_stream_completed = True
-                                        break
-                                    try:
-                                        p = json.loads(raw)
-                                        delta = p["choices"][0]["delta"].get("content", "")
-                                        if delta:
-                                            reply_accumulator.append(delta)
-                                            yield f"data: {json.dumps({'token': delta, 'delta': delta})}\n\n"
-                                    except Exception:
-                                        pass
-                        if not provider_stream_completed:
-                            yield f"data: {json.dumps({'error': 'Assistant error: AI provider stream ended before completion.', 'code': 500})}\n\n"
-                            return
-                    else:
-                        # Direct content without tool call
-                        content = message.get("content") or ""
-                        reply_accumulator.append(content)
-                        yield f"data: {json.dumps({'token': content, 'delta': content})}\n\n"
-
-                final_text = "".join(reply_accumulator)
-                with SessionLocal() as save_db:
-                    s = save_db.query(ChatSession).filter_by(id=sess_id).first()
-                    c = save_db.query(AssistantConversation).filter_by(id=conv_id).first()
-                    title_res = "Chat"
-                    if s:
-                        if s.title == "New chat":
-                            clean_t = user_text.split("\n")[0][:40].strip()
-                            s.title = clean_t or "Chat"
-                        s.updated_at = datetime.utcnow()
-                        save_db.add(ChatMessage(session_id=sess_id, role="assistant", content=final_text, language=payload.language))
-                        title_res = s.title
-                    if c:
-                        if c.title == "New chat":
-                            c.title = title_res
-                        c.updated_at = datetime.utcnow()
-                        save_db.add(AssistantMessage(conversation_id=conv_id, role="assistant", content=final_text))
-                    save_db.commit()
-
-                _record_conversion_artifacts(u.id, artifacts_collected)
-                record_activity(u.id, "assistant.message", "chat_session", sess_id, {
-                    "mode": "stream", "language": payload.language,
-                    "streamed": True, "attachment_count": len(attachments),
-                    "tool_count": len(artifacts_collected),
-                })
-                yield f"data: {json.dumps({'done': True, 'reply': final_text, 'artifacts': artifacts_collected, 'session_id': sess_id, 'conversation_id': conv_id, 'title': title_res})}\n\n"
-
-            except HTTPException as e:
-                yield f"data: {json.dumps({'error': e.detail, 'code': e.status_code})}\n\n"
-            except Exception as e:
-                logger.exception("Error in send_chat_message stream")
-                err_text = f"Assistant error: {str(e)}"
-                with SessionLocal() as err_db:
-                    partial_text = "".join(reply_accumulator).strip()
-                    if partial_text:
-                        err_db.add(ChatMessage(session_id=sess_id, role="assistant", content=partial_text, language=payload.language))
-                        err_db.add(AssistantMessage(conversation_id=conv_id, role="assistant", content=partial_text))
-                    s = err_db.query(ChatSession).filter_by(id=sess_id).first()
-                    if s:
-                        s.updated_at = datetime.utcnow()
-                    err_db.commit()
-                yield f"data: {json.dumps({'error': err_text, 'code': 500, 'session_id': sess_id, 'conversation_id': sess_id})}\n\n"
-
-        return StreamingResponse(stream_generator(), media_type="text/event-stream")
-
-    # Non-streaming fallback
-    async with httpx.AsyncClient(timeout=timeout_sec) as client:
-        resp_data, model_used = await llm_chat(client, base, key, msgs, CHATBOT_TOOL_SCHEMAS, temperature=temperature, preferred_model=model)
-        message = resp_data["choices"][0]["message"]
-        artifacts = []
-
-        if message.get("tool_calls"):
-            msgs.append(message)
-            for tool_call in message["tool_calls"]:
-                fn = tool_call["function"]
-                try:
-                    t_args = json.loads(fn.get("arguments", "{}"))
-                except Exception:
-                    t_args = {}
-                if "attachment_id" not in t_args and attachments:
-                    t_args["attachment_id"] = attachments[0]["id"]
-                try:
-                    t_res, t_art = execute_tool_call(fn["name"], t_args, u.id, db)
-                except HTTPException as tool_error:
-                    t_res, t_art = {"error": tool_error.detail}, None
-                if t_art:
-                    artifacts.append(t_art)
-                msgs.append({"role": "tool", "tool_call_id": tool_call["id"], "content": json.dumps(t_res)})
-
-            follow_up, _ = await llm_chat(client, base, key, msgs, temperature=temperature, preferred_model=model)
-            final_text = follow_up["choices"][0]["message"].get("content") or ""
-        else:
-            final_text = message.get("content") or ""
-
-        db.add(ChatMessage(session_id=sess_id, role="assistant", content=final_text, language=payload.language))
-        db.add(AssistantMessage(conversation_id=conv_id, role="assistant", content=final_text))
-        session.updated_at = datetime.utcnow()
-        conv.updated_at = datetime.utcnow()
-        db.commit()
-        _record_conversion_artifacts(u.id, artifacts)
+    def log_completed() -> None:
+        # Logged only once a complete answer was produced and saved.
         record_activity(u.id, "assistant.message", "chat_session", sess_id, {
-            "mode": "chat", "language": payload.language,
-            "attachment_count": len(attachments), "tool_count": len(artifacts),
+            "mode": "stream" if payload.stream else "chat", "language": payload.language,
+            "attachment_count": len(attachments), "regenerate": payload.regenerate,
         })
 
-        return {
-            "text": final_text,
-            "reply": final_text,
-            "artifacts": artifacts,
-            "session_id": sess_id,
-            "conversation_id": conv_id,
-            "title": session.title,
-        }
+    if payload.stream:
+        async def with_session_header():
+            yield sse({"session": True, "session_id": sess_id, "conversation_id": sess_id, "title": sess_title})
+            async for event in stream:
+                if event.startswith('data: {"done": true'):
+                    log_completed()
+                yield event
+
+        return StreamingResponse(
+            with_session_header(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # Non-streaming: run the same pipeline and return the final message.
+    final: dict[str, Any] = {}
+    error: dict[str, Any] | None = None
+    async for event in stream:
+        data = json.loads(event[len("data: "):])
+        if data.get("done"):
+            final = data
+        elif data.get("error"):
+            error = data
+    if error and not final:
+        raise HTTPException(error.get("code", 500), error["error"])
+    log_completed()
+    return {
+        "text": final.get("reply", ""),
+        "reply": final.get("reply", ""),
+        "sources": final.get("sources", []),
+        "meta": final.get("meta", {}),
+        "artifacts": [],
+        "session_id": sess_id,
+        "conversation_id": sess_id,
+        "title": final.get("title", sess_title),
+    }

@@ -95,36 +95,34 @@ class ExportAndTranslationApiTests(ApiTestCase):
         self.assertEqual(self.client.post("/api/export/text", headers=headers, json={"text": "x", "format": "exe"}).status_code, 400)
         self.assertEqual(self.client.post("/api/export/text", json={"text": "x", "format": "txt"}).status_code, 401)
 
-    def test_languages_report_unavailable_without_provider(self):
+    def test_languages_report_unavailable_without_local_engines(self):
         headers = self.headers()
-        with patch("app.routers.translation.configured_providers", return_value=[]), patch(
-            "app.routers.translation.llm_setting", side_effect=lambda name, default="": ""
-        ):
-            r = self.client.get("/api/translation/languages?probe=true", headers=headers)
+
+        async def engines():
+            return {"indictrans2": {"available": False}, "qwen": False, "model": "qwen2.5:3b"}
+
+        with patch("app.routers.translation._local_engines", engines):
+            r = self.client.get("/api/translation/languages", headers=headers)
         body = r.json()
         self.assertFalse(body["provider_configured"])
-        self.assertEqual(len(body["languages"]), 12)
         self.assertTrue(all(item["status"] == "unavailable" for item in body["languages"]))
         self.assertEqual([i["name"] for i in body["languages"]][:3], ["English", "Tamil", "Hindi"])
 
-    def test_language_probe_marks_languages_the_model_cannot_do_as_unavailable(self):
+    def test_language_probe_marks_languages_the_local_model_cannot_do_as_unavailable(self):
         headers = self.headers()
+
+        async def engines():
+            return {"indictrans2": {"available": False}, "qwen": True, "model": "qwen2.5:3b"}
 
         async def fake_completion(messages):
             target = messages[0]["content"].split("into ")[1].split(".")[0]
             return {
                 "Hindi": "सुप्रभात। कृपया कल तक रिपोर्ट भेज दें।",
                 "French": "Bonjour. Veuillez m'envoyer le rapport demain.",
-                "English": "Please send the report by tomorrow.",
             }.get(target, "Good morning please send the report")  # model cannot do other languages
 
-        def settings(name, default=""):
-            return {"LLM_API_KEY": "k", "LLM_BASE_URL": "http://x/v1", "LLM_MODEL": "probe-model"}.get(name, default)
-
-        with patch("app.routers.translation.configured_providers", return_value=[]), \
-             patch("app.routers.translation.ai_completion", fake_completion), \
-             patch("app.routers.translation.llm_setting", settings), \
-             patch("app.routers.translation.llm_models", lambda: ["probe-model"]):
+        with patch("app.routers.translation._local_engines", engines), \
+             patch("app.routers.translation.ai_completion", fake_completion):
             r = self.client.get("/api/translation/languages?probe=true", headers=headers)
         status = {i["name"]: i["status"] for i in r.json()["languages"]}
         self.assertEqual(status["Hindi"], "available")

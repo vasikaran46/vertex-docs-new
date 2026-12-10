@@ -29,3 +29,23 @@ def get_db():
     db=SessionLocal()
     try: yield db
     finally: db.close()
+
+
+def ensure_local_schema() -> None:
+    """Add columns introduced for RAG citations to existing databases (idempotent, additive only)."""
+    from sqlalchemy import inspect, text
+
+    wanted = {
+        "chat_messages": {"meta": "JSON"},
+        "document_chunks": {"page": "INTEGER", "section": "VARCHAR(255)"},
+    }
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table, columns in wanted.items():
+            if table not in tables:
+                continue
+            existing = {c["name"] for c in inspector.get_columns(table)}
+            for name, ddl in columns.items():
+                if name not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))

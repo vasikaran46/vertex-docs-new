@@ -8,108 +8,12 @@ from unittest import mock
 import httpx
 
 from tests.support import ApiTestCase  # noqa: F401  (sets env + sqlite before app import)
-from app import translation_engine as engine
+from app import language_service, translation_engine as engine
 from app.humanizer import clean_model_output, humanize_local, looks_non_english
 from app.doc_retrieval import extractive_answer, relevant_context
 
 
-def _mock_client(handler):
-    real = httpx.AsyncClient
-
-    class Patched(real):
-        def __init__(self, *a, **k):
-            k["transport"] = httpx.MockTransport(handler)
-            super().__init__(*a, **k)
-
-    return mock.patch.object(engine.httpx, "AsyncClient", Patched)
-
-
-class TranslationEngineTests(unittest.TestCase):
-    def setUp(self):
-        for name in ("GOOGLE_TRANSLATE_API_KEY", "INDICTRANS_URL", "TRANSLATION_ALLOW_UNOFFICIAL_GOOGLE", "TRANSLATION_PROVIDERS"):
-            os.environ.pop(name, None)
-
-    def test_no_provider_returns_none(self):
-        self.assertIsNone(asyncio.run(engine.translate_with_providers("Hello", "en", "ta")))
-
-    def test_google_cloud_request_and_response(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "test-key"
-        seen = {}
-
-        def handler(request: httpx.Request):
-            seen["url"] = str(request.url)
-            seen["body"] = json.loads(request.content)
-            return httpx.Response(200, json={"data": {"translations": [{"translatedText": "வணக்கம் &amp; நன்றி"}]}})
-
-        with _mock_client(handler):
-            result = asyncio.run(engine.translate_with_providers("Hello & thanks", "en", "ta"))
-        self.assertEqual(result.provider, "google")
-        self.assertEqual(result.translation, "வணக்கம் & நன்றி")
-        self.assertIn("key=test-key", seen["url"])
-        self.assertEqual(seen["body"]["target"], "ta")
-        self.assertEqual(seen["body"]["source"], "en")
-        self.assertEqual(seen["body"]["format"], "text")
-
-    def test_auto_source_omits_source_field(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "k"
-        seen = {}
-
-        def handler(request):
-            seen["body"] = json.loads(request.content)
-            return httpx.Response(200, json={"data": {"translations": [{"translatedText": "Hello"}]}})
-
-        with _mock_client(handler):
-            asyncio.run(engine.translate_with_providers("வணக்கம்", "auto", "en"))
-        self.assertNotIn("source", seen["body"])
-
-    def test_google_failure_falls_through_to_next_provider(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "bad"
-        os.environ["INDICTRANS_URL"] = "https://indic.example/translate"
-
-        def handler(request: httpx.Request):
-            if "googleapis" in request.url.host:
-                return httpx.Response(403, json={"error": {"message": "API key not valid"}})
-            return httpx.Response(200, json={"translations": ["नमस्ते"]})
-
-        with _mock_client(handler):
-            result = asyncio.run(engine.translate_with_providers("Hello", "en", "hi"))
-        self.assertEqual(result.provider, "indictrans")
-        self.assertEqual(result.translation, "नमस्ते")
-
-    def test_all_failing_raises_with_reason(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "bad"
-
-        def handler(request):
-            return httpx.Response(403, json={"error": {"message": "API key not valid"}})
-
-        with _mock_client(handler):
-            with self.assertRaises(engine.ProviderFailed) as ctx:
-                asyncio.run(engine.translate_with_providers("Hello", "en", "ta"))
-        self.assertIn("API key not valid", str(ctx.exception))
-
-    def test_unofficial_google_is_opt_in(self):
-        def handler(request):
-            return httpx.Response(200, json=[[["Bonjour", "Hello", None, None, 1]], None, "en"])
-
-        with _mock_client(handler):
-            self.assertIsNone(asyncio.run(engine.translate_with_providers("Hello", "en", "fr")))
-            os.environ["TRANSLATION_ALLOW_UNOFFICIAL_GOOGLE"] = "true"
-            result = asyncio.run(engine.translate_with_providers("Hello", "en", "fr"))
-        self.assertEqual(result.translation, "Bonjour")
-
-    def test_tanglish_is_tamil_transliterated(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "k"
-        seen = {}
-
-        def handler(request):
-            seen["body"] = json.loads(request.content)
-            return httpx.Response(200, json={"data": {"translations": [{"translatedText": "வணக்கம்"}]}})
-
-        with _mock_client(handler):
-            result = asyncio.run(engine.translate_with_providers("Hello", "en", "tanglish"))
-        self.assertEqual(seen["body"]["target"], "ta")
-        self.assertEqual(result.translation, "vanakkam")
-
+class SplitAndShortCircuitTests(unittest.TestCase):
     def test_long_text_is_chunked(self):
         text = ("Sentence number one is here. " * 400).strip()
         chunks = engine.split_text(text, 1000)
@@ -194,8 +98,6 @@ class RetrievalTests(unittest.TestCase):
 class EndpointTests(ApiTestCase):
     def setUp(self):
         super().setUp()
-        for name in ("GOOGLE_TRANSLATE_API_KEY", "INDICTRANS_URL", "TRANSLATION_ALLOW_UNOFFICIAL_GOOGLE", "TRANSLATION_PROVIDERS"):
-            os.environ.pop(name, None)
         _, token = self.create_account()
         self.headers = {"Authorization": f"Bearer {token}"}
 
@@ -207,58 +109,6 @@ class EndpointTests(ApiTestCase):
         self.assertEqual(body["engine"], "local")
         self.assertNotIn("utilize", body["humanized_text"])
         self.assertTrue(body["notice"])
-
-    def test_humanize_non_english_without_engines_explains_what_to_configure(self):
-        response = self.client.post("/api/ai/humanize", headers=self.headers, json={
-            "text": "இது ஒரு சோதனை வாக்கியம் ஆகும் இது நீண்ட வாக்கியம்.", "writing_style": "simple", "strength": 3})
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("GOOGLE_TRANSLATE_API_KEY", response.json()["detail"])
-
-    def test_translate_without_provider_gives_actionable_message(self):
-        response = self.client.post("/api/ai/translate", headers=self.headers, json={
-            "text": "Hello", "source_language": "en", "target_language": "ta"})
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("GOOGLE_TRANSLATE_API_KEY", response.json()["detail"])
-
-    def test_translate_uses_engine_and_reports_provider(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "k"
-
-        def handler(request):
-            return httpx.Response(200, json={"data": {"translations": [{"translatedText": "Bonjour"}]}})
-
-        with _mock_client(handler):
-            response = self.client.post("/api/ai/translate", headers=self.headers, json={
-                "text": "Hello", "source_language": "en", "target_language": "fr"})
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["translation"], "Bonjour")
-        self.assertEqual(response.json()["provider"], "google")
-
-    def test_humanize_non_english_round_trips_through_engine(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "k"
-        calls = []
-
-        def handler(request):
-            body = json.loads(request.content)
-            calls.append(body["target"])
-            out = "We utilize tools in order to work." if body["target"] == "en" else "நாங்கள் கருவிகளை பயன்படுத்துகிறோம்"
-            return httpx.Response(200, json={"data": {"translations": [{"translatedText": out}]}})
-
-        with _mock_client(handler):
-            response = self.client.post("/api/ai/humanize", headers=self.headers, json={
-                "text": "நாங்கள் வேலை செய்ய கருவிகளை பயன்படுத்துகிறோம் என்பது உண்மை.", "writing_style": "simple", "strength": 3})
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(calls, ["en", "ta"])
-        self.assertEqual(response.json()["engine"], "local+translation")
-
-    def test_language_check_reports_engine(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "k"
-        response = self.client.get("/api/translation/languages", headers=self.headers)
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["engines"], ["google"])
-        statuses = {item["code"]: item["status"] for item in body["languages"]}
-        self.assertEqual(statuses["ta"], "available")
-        self.assertEqual(statuses["tanglish"], "available")
 
     def test_new_theme_ids_are_accepted(self):
         for theme in ("violet", "aurora-pink", "forest-dark"):
@@ -356,181 +206,95 @@ class SummarizeFileTests(ApiTestCase):
         self.assertEqual(bad.status_code, 400)
 
 
-class IndicTransClientTests(unittest.TestCase):
-    """The local IndicTrans2 service can answer in several shapes; every one must work."""
+class LocalTranslationRoutingTests(unittest.TestCase):
+    """Offline translation routing: IndicTrans2 for en->Indic, local Qwen otherwise, never a cloud API."""
 
-    def setUp(self):
-        for name in ("GOOGLE_TRANSLATE_API_KEY", "TRANSLATION_ALLOW_UNOFFICIAL_GOOGLE", "TRANSLATION_PROVIDERS"):
-            os.environ.pop(name, None)
-        os.environ["INDICTRANS_URL"] = "http://localhost:8001/translate"
+    def test_en_to_indic_uses_indictrans2(self):
+        async def fake_it2(texts, src, tgt):
+            self.assertEqual((src, tgt), ("en", "ta"))
+            return ["வணக்கம்" for _ in texts]
 
-    def tearDown(self):
-        os.environ.pop("INDICTRANS_URL", None)
-
-    def _run(self, text, src, tgt, handler):
-        with _mock_client(handler):
-            return asyncio.run(engine.translate_with_providers(text, src, tgt))
-
-    def test_accepts_translation_string_shape(self):
-        seen = {}
-
-        def handler(request):
-            seen["body"] = json.loads(request.content)
-            return httpx.Response(200, json={"translation": "வணக்கம்"})
-
-        result = self._run("Hello", "en", "ta", handler)
-        self.assertEqual((result.provider, result.translation), ("indictrans", "வணக்கம்"))
-        self.assertEqual(seen["body"]["src_lang"], "eng_Latn")
-        self.assertEqual(seen["body"]["tgt_lang"], "tam_Taml")
-        self.assertEqual(seen["body"]["text"], "Hello")
-
-    def test_accepts_list_and_nested_shapes(self):
-        for payload in ({"translations": ["नमस्ते"]}, {"translated_text": "नमस्ते"}, {"data": {"translation": "नमस्ते"}}, {"output": ["नमस्ते"]}):
-            result = self._run("Hello", "en", "hi", lambda r, p=payload: httpx.Response(200, json=p))
-            self.assertEqual(result.translation, "नमस्ते", payload)
-
-    def test_indic_to_indic_pivots_through_english(self):
-        calls = []
-
-        def handler(request):
-            body = json.loads(request.content)
-            calls.append((body["src_lang"], body["tgt_lang"]))
-            return httpx.Response(200, json={"translation": "Hello" if body["tgt_lang"] == "eng_Latn" else "नमस्ते"})
-
-        result = self._run("வணக்கம்", "ta", "hi", handler)
-        self.assertEqual(calls, [("tam_Taml", "eng_Latn"), ("eng_Latn", "hin_Deva")])
-        self.assertEqual(result.translation, "नमस्ते")
-
-    def test_unsupported_pairs_skip_indictrans(self):
-        for src, tgt in (("en", "ja"), ("en", "fr"), ("de", "en"), ("es", "ta")):
-            self.assertIsNone(self._run("Hello", src, tgt, lambda r: httpx.Response(200, json={"translation": "x"})), (src, tgt))
+        with mock.patch.object(language_service, "_indictrans", fake_it2):
+            result = asyncio.run(language_service.translate("Hello", "en", "ta"))
+        self.assertEqual(result.engine, "indictrans2")
+        self.assertIn("வணக்கம்", result.text)
 
     def test_tanglish_target_uses_tamil_then_transliterates(self):
-        result = self._run("Hello", "en", "tanglish", lambda r: httpx.Response(200, json={"translation": "வணக்கம்"}))
-        self.assertEqual((result.provider, result.translation), ("indictrans", "vanakkam"))
+        async def fake_it2(texts, src, tgt):
+            return ["வணக்கம்" for _ in texts]
 
-    def test_service_down_gives_actionable_error(self):
-        def handler(request):
-            raise httpx.ConnectError("refused")
+        with mock.patch.object(language_service, "_indictrans", fake_it2):
+            result = asyncio.run(language_service.translate("Hello", "en", "tanglish"))
+        self.assertEqual(result.engine, "indictrans2+transliteration")
+        self.assertTrue(result.text.isascii() and result.text.strip())
 
-        with self.assertRaises(engine.ProviderFailed) as ctx:
-            self._run("Hello", "en", "ta", handler)
-        self.assertIn("Is it running", str(ctx.exception))
+    def test_indic_to_indic_pivots_through_english_locally(self):
+        async def fake_health(timeout=4.0):
+            return {"available": True, "en_to_indic": True, "indic_to_en": False}
 
-    def test_validation_error_body_is_surfaced(self):
-        def handler(request):
-            return httpx.Response(422, json={"detail": [{"loc": ["body", "sentences"], "msg": "field required"}]})
+        async def fake_qwen(text, src, tgt, model=None):
+            self.assertEqual((src, tgt), ("ta", "en"))
+            return "Hello"
 
-        with self.assertRaises(engine.ProviderFailed) as ctx:
-            self._run("Hello", "en", "ta", handler)
-        self.assertIn("422", str(ctx.exception))
-        self.assertIn("field required", str(ctx.exception))
+        async def fake_it2(texts, src, tgt):
+            self.assertEqual((src, tgt), ("en", "hi"))
+            return ["नमस्ते" for _ in texts]
 
-    def test_google_free_enabled_when_listed_explicitly(self):
-        os.environ.pop("INDICTRANS_URL")
-        os.environ["TRANSLATION_PROVIDERS"] = "indictrans,google_free"
-        result = self._run("Hello", "en", "fr", lambda r: httpx.Response(200, json=[[["Bonjour", "Hello", None, None, 1]], None, "en"]))
-        self.assertEqual((result.provider, result.translation), ("google_free", "Bonjour"))
-        os.environ.pop("TRANSLATION_PROVIDERS")
+        with mock.patch.object(language_service, "indictrans_health", fake_health), \
+             mock.patch.object(language_service, "_qwen_translate", fake_qwen), \
+             mock.patch.object(language_service, "_indictrans", fake_it2):
+            result = asyncio.run(language_service.translate("வணக்கம்", "ta", "hi"))
+        self.assertIn("नमस्ते", result.text)
+        self.assertTrue(result.warnings)  # tells the user Qwen handled the Indic->English step
 
-    def test_default_order_prefers_local_models(self):
-        os.environ["GOOGLE_TRANSLATE_API_KEY"] = "k"
-        order = []
+    def test_service_down_is_reported_not_sent_online(self):
+        # tests/support.py points INDICTRANS_URL at a closed local port.
+        with self.assertRaises(language_service.TranslationUnavailable):
+            asyncio.run(language_service.translate("Hello", "en", "ta"))
 
-        def handler(request):
-            order.append(request.url.host)
-            if request.url.host == "localhost":
-                return httpx.Response(200, json={"translation": "वणक्कम्"})
-            return httpx.Response(200, json={"data": {"translations": [{"translatedText": "x"}]}})
-
-        result = self._run("Hello", "en", "hi", handler)
-        self.assertEqual(order[0], "localhost")
-        self.assertEqual(result.provider, "indictrans")
-        os.environ.pop("GOOGLE_TRANSLATE_API_KEY")
-
-    def test_probe_reports_each_provider(self):
-        os.environ["TRANSLATION_PROVIDERS"] = "indictrans,google"
-        report = asyncio.run(engine.probe_providers()) if False else None
-        with _mock_client(lambda r: httpx.Response(200, json={"translation": "नमस्ते"})):
-            report = asyncio.run(engine.probe_providers())
-        by_name = {item["provider"]: item for item in report}
-        self.assertTrue(by_name["indictrans"]["working"])
-        self.assertFalse(by_name["google"]["configured"])
-        self.assertNotIn("test-key", json.dumps(report))
-        os.environ.pop("TRANSLATION_PROVIDERS")
+    def test_provider_order_is_local_only(self):
+        self.assertEqual(engine.provider_order(), ["indictrans", "bharat_tanglish", "llm"])
+        self.assertEqual(engine.GOOGLE_CODES, {})
 
 
-class ChatbotFallbackTests(ApiTestCase):
-    """The assistant UI uses /api/chat/message; it must survive model and tool-support failures."""
-
+class LocalEndpointTests(ApiTestCase):
     def setUp(self):
         super().setUp()
         _, token = self.create_account()
         self.headers = {"Authorization": f"Bearer {token}"}
-        os.environ.update({
-            "LLM_PROVIDER": "openrouter",
-            "LLM_API_KEY": "k",
-            "LLM_BASE_URL": "http://llm.test/v1",
-            "LLM_MODEL": "first/model:free",
-        })
 
-    def tearDown(self):
-        for name in ("LLM_PROVIDER", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
-            os.environ.pop(name, None)
+    def test_translate_without_local_engines_gives_actionable_503(self):
+        response = self.client.post("/api/ai/translate", headers=self.headers, json={
+            "text": "Hello", "source_language": "en", "target_language": "ta"})
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertNotIn("GOOGLE", response.json()["detail"])
 
-    def _chat(self, handler, stream=False):
-        real = httpx.AsyncClient
+    def test_translate_uses_indictrans2_and_reports_provider(self):
+        async def fake_it2(texts, src, tgt):
+            return ["வணக்கம்" for _ in texts]
 
-        class Patched(real):
-            def __init__(self, *a, **k):
-                k["transport"] = httpx.MockTransport(handler)
-                super().__init__(*a, **k)
+        with mock.patch.object(language_service, "_indictrans", fake_it2):
+            response = self.client.post("/api/ai/translate", headers=self.headers, json={
+                "text": "Hello", "source_language": "en", "target_language": "ta"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("வணக்கம்", response.json()["translation"])
+        self.assertIn("indictrans", response.json()["provider"])
 
-        with mock.patch.object(httpx, "AsyncClient", Patched):
-            return self.client.post("/api/chat/message", headers=self.headers, json={"text": "What is 2+2?", "language": "en", "stream": stream})
+    def test_language_check_reports_local_engines(self):
+        async def engines():
+            return {"indictrans2": {"available": True, "en_to_indic": True}, "qwen": True, "model": "qwen2.5:3b"}
 
-    def test_retries_without_tools_when_provider_rejects_them(self):
-        bodies = []
+        with mock.patch("app.routers.translation._local_engines", engines):
+            body = self.client.get("/api/translation/languages", headers=self.headers).json()
+        self.assertIn("indictrans2", body["engines"])
+        statuses = {item["code"]: item["status"] for item in body["languages"]}
+        self.assertEqual(statuses["ta"], "available")
+        self.assertEqual(statuses["tanglish"], "available")
 
-        def handler(request):
-            body = json.loads(request.content)
-            bodies.append(body)
-            if "tools" in body:
-                return httpx.Response(404, json={"error": {"message": "No endpoints found that support tool use"}})
-            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "Four."}}]})
-
-        r = self._chat(handler)
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["text"], "Four.")
-        self.assertEqual([("tools" in b) for b in bodies], [True, False])
-
-    def test_falls_back_to_second_model_when_first_is_rate_limited(self):
-        tried = []
-
-        def handler(request):
-            model = json.loads(request.content)["model"]
-            tried.append(model)
-            if model == "first/model:free":
-                return httpx.Response(429, json={"error": "rate limited"})
-            return httpx.Response(200, json={"choices": [{"message": {"content": "From fallback"}}]})
-
-        r = self._chat(handler)
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["text"], "From fallback")
-        self.assertEqual(tried[0], "first/model:free")
-        self.assertEqual(tried[1], "openai/gpt-4o-mini")
-
-    def test_rejected_key_gives_clear_error(self):
-        r = self._chat(lambda req: httpx.Response(401, json={"error": "bad key"}))
-        self.assertEqual(r.status_code, 401)
-        self.assertIn("LLM_API_KEY", r.json()["detail"])
-
-    def test_streaming_reports_failure_as_event_not_crash(self):
-        r = self._chat(lambda req: httpx.Response(500, text="boom"), stream=True)
-        self.assertEqual(r.status_code, 200)
-        self.assertIn("No configured AI model answered", r.text)
-
-    def test_streaming_success(self):
-        r = self._chat(lambda req: httpx.Response(200, json={"choices": [{"message": {"content": "Four."}}]}), stream=True)
-        self.assertIn('"token": "Four."', r.text)
-        self.assertIn('"done": true', r.text)
+    def test_chat_reports_unreachable_local_model_as_event(self):
+        session = self.client.post("/api/chat/sessions", headers=self.headers, json={"title": "t"}).json()
+        response = self.client.post("/api/chat/message", headers=self.headers,
+                                    json={"text": "hello there", "session_id": session["id"], "stream": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn('"error"', response.text)
+        self.assertIn("Ollama", response.text)

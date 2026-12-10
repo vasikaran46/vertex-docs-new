@@ -1,3 +1,4 @@
+import asyncio
 import io
 import unittest
 from pathlib import Path
@@ -417,14 +418,14 @@ class ChatbotConversionMatrixTests(ApiTestCase):
 
             # Attach existing doc
             payload = AttachFromDocumentIn(document_id=doc_id)
-            record = attach_from_workspace_document(payload, db=db, u=user)
+            record = asyncio.run(attach_from_workspace_document(payload, db=db, u=user))
             self.assertEqual(record["filename"], "workspace_notes.txt")
             self.assertEqual(record["extension"], ".txt")
 
             # Try to attach nonexistent document -> 404
             bad_payload = AttachFromDocumentIn(document_id=999999)
             with self.assertRaises(HTTPException) as cm:
-                attach_from_workspace_document(bad_payload, db=db, u=user)
+                asyncio.run(attach_from_workspace_document(bad_payload, db=db, u=user))
             self.assertEqual(cm.exception.status_code, 404)
 
             # Try to attach document belonging to another user -> 404
@@ -438,7 +439,7 @@ class ChatbotConversionMatrixTests(ApiTestCase):
             db.refresh(other_user)
 
             with self.assertRaises(HTTPException) as cm:
-                attach_from_workspace_document(payload, db=db, u=other_user)
+                asyncio.run(attach_from_workspace_document(payload, db=db, u=other_user))
             self.assertEqual(cm.exception.status_code, 404)
 
 

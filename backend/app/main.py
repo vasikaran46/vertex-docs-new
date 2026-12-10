@@ -6,16 +6,19 @@ ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 if not os.getenv("VERTEX_IGNORE_ENV_FILE"):
     load_dotenv(dotenv_path=ENV_FILE, override=True)
 
+# Strict offline mode: no library may reach the Hugging Face Hub or other model hubs.
+for _offline_flag in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+    os.environ.setdefault(_offline_flag, "1")
+
 print("Vertex Docs .env path:", ENV_FILE)
-print("Vertex Docs LLM API key loaded:", bool(os.getenv("LLM_API_KEY", "").strip()))
-print("Vertex Docs LLM model:", os.getenv("LLM_MODEL"))
+print("Vertex Docs local chat model:", os.getenv("OLLAMA_MODEL") or os.getenv("LLM_MODEL"))
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .database import Base, engine
+from .database import Base, engine, ensure_local_schema
 from . import models
-from .routers import auth, settings, documents, pdf, ai, templates, admin, notifications, history, sharing, annotations, signatures, export, translation
+from .routers import auth, settings, documents, pdf, ai, templates, admin, notifications, history, sharing, annotations, signatures, export, translation, models_health, local_ai
 from .chatbot.routes import router as chatbot_router
 
 
@@ -25,6 +28,7 @@ Base.metadata.create_all(
     bind=engine,
     tables=[table for table in Base.metadata.sorted_tables if table.name != "activity_logs"],
 )
+ensure_local_schema()
 
 
 # Initialize FastAPI
@@ -82,6 +86,8 @@ for router in (
     signatures.router,
     export.router,
     translation.router,
+    models_health.router,
+    local_ai.router,
     chatbot_router,
 ):
     app.include_router(router)

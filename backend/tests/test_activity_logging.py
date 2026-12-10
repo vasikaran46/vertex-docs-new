@@ -293,35 +293,38 @@ class ActivityLoggingTests(ApiTestCase):
         self.assert_stream_messages_persisted(user_id, True)
 
     def test_chatbot_stream_requires_completion_marker_before_persistence_and_logging(self):
+        """The local Ollama stream must finish with done:true before the answer is saved and logged."""
+        from app.models import ChatMessage, ChatSession
+
         _, token = self.create_account()
         auth = {"Authorization": f"Bearer {token}"}
         user_id = self.user_id_for(token)
-        conversation = self.client.post("/api/chat/conversations", headers=auth).json()
-        token_line = 'data: {"choices":[{"delta":{"content":"partial"}}]}'
-        payload = {"text": "test", "conversation_id": conversation["id"], "stream": True}
+        session = self.client.post("/api/chat/sessions", headers=auth, json={"title": "test"}).json()
+        payload = {"text": "test", "session_id": session["id"], "stream": True}
 
-        with patch.dict(os.environ, {"LLM_API_KEY": "test-key"}), patch(
-            "app.chatbot.routes.httpx.AsyncClient",
-            return_value=FakeProviderClient([token_line]),
-        ):
+        def assistant_count():
+            with SessionLocal() as db:
+                return (db.query(ChatMessage).join(ChatSession, ChatSession.id == ChatMessage.session_id)
+                        .filter(ChatSession.user_id == user_id, ChatMessage.role == "assistant").count())
+
+        no_translation = patch("app.chatbot.rag_chat._translation_capabilities",
+                               return_value={"indictrans": False, "tanglish": False})
+        partial = ['{"message": {"content": "partial"}, "done": false}']
+        with no_translation, patch("app.local_llm.httpx.AsyncClient", return_value=FakeProviderClient(partial)):
             premature = self.client.post("/api/chat/message", headers=auth, json=payload)
         self.assertEqual(premature.status_code, 200, premature.text)
         self.assertIn("ended before completion", premature.text)
         self.assertNotIn('"done": true', premature.text)
         self.assertNotIn("assistant.message", self.activity_actions(user_id))
-        self.assert_stream_messages_persisted(user_id, False)
+        self.assertEqual(assistant_count(), 0)
 
-        complete_line = 'data: {"choices":[{"delta":{"content":"complete"}}]}'
-        with patch.dict(os.environ, {"LLM_API_KEY": "test-key"}), patch(
-            "app.chatbot.routes.httpx.AsyncClient",
-            return_value=FakeProviderClient([complete_line, "data: [DONE]"]),
-        ):
-            complete = self.client.post("/api/chat/message", headers=auth, json=payload)
-        self.assertEqual(complete.status_code, 200, complete.text)
-        self.assertIn('"done": true', complete.text)
+        complete = ['{"message": {"content": "complete"}, "done": false}', '{"message": {"content": ""}, "done": true}']
+        with no_translation, patch("app.local_llm.httpx.AsyncClient", return_value=FakeProviderClient(complete)):
+            finished = self.client.post("/api/chat/message", headers=auth, json=payload)
+        self.assertEqual(finished.status_code, 200, finished.text)
+        self.assertIn('"done": true', finished.text)
         self.assertEqual(self.activity_actions(user_id).count("assistant.message"), 1)
-        self.assert_stream_messages_persisted(user_id, True)
-
+        self.assertEqual(assistant_count(), 1)
 
 if __name__ == "__main__":
     import unittest

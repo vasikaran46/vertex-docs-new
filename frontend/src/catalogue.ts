@@ -43,6 +43,11 @@ export const languages: [string, string][] = [
   ['bn', 'Bengali'],
   ['fr', 'French'],
   ['es', 'Spanish'],
+  ['mr', 'Marathi'],
+  ['gu', 'Gujarati'],
+  ['pa', 'Punjabi'],
+  ['or', 'Odia'],
+  ['as', 'Assamese'],
   ['tanglish', 'Tanglish'],
 ];
 

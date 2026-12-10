@@ -77,6 +77,11 @@ LANGUAGE_NAMES = {
     "bn": "Bengali",
     "fr": "French",
     "es": "Spanish",
+    "mr": "Marathi",
+    "gu": "Gujarati",
+    "pa": "Punjabi",
+    "or": "Odia",
+    "as": "Assamese",
     "tanglish": "Tanglish",
 }
 SOURCE_LANGUAGES = {"auto", *LANGUAGE_NAMES}
@@ -86,7 +91,7 @@ TRANSLATION_CONCURRENCY = 4
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 FATAL_STATUS_CODES = {401, 402, 403, 404}
 RETRY_DELAY_SECONDS = 1.2
-FREE_FALLBACK_MODELS = ["inclusionai/ling-3.2-flash:free", "google/gemma-4-31b-it:free"]
+FREE_FALLBACK_MODELS: list[str] = []  # cloud fallbacks removed: local models only
 SCRIPT_LANGUAGE_RANGES = {
     "ta": (0x0B80, 0x0BFF),
     "hi": (0x0900, 0x097F),
@@ -392,10 +397,13 @@ def llm_models() -> list[str]:
 
 
 async def ai_completion(messages: list[dict]) -> str:
-    key = llm_setting("LLM_API_KEY")
-    if not key:
-        raise HTTPException(503, "Add LLM_API_KEY to backend/.env")
-    base = llm_setting("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    from ..local_llm import LocalModelError, ollama_base
+
+    key = llm_setting("LLM_API_KEY") or "ollama"
+    try:
+        base = ollama_base() + "/v1"  # local Ollama only; non-local hosts are refused
+    except LocalModelError as error:
+        raise HTTPException(503, str(error)) from error
     models = llm_models()
     last_error: httpx.Response | None = None
     last_model = models[0]
@@ -413,7 +421,7 @@ async def ai_completion(messages: list[dict]) -> str:
                     if attempt == 0:
                         await asyncio.sleep(RETRY_DELAY_SECONDS)
                         continue
-                    raise HTTPException(502, "Could not reach the AI provider. Check your connection and LLM_BASE_URL.") from error
+                    raise HTTPException(503, "Could not reach the local Ollama server. Start Ollama (qwen2.5:3b).") from error
                 if response.status_code < 400:
                     try:
                         return response.json()["choices"][0]["message"]["content"]
@@ -453,13 +461,8 @@ async def translate_text(x: TranslationIn):
     try:
         result = await _translate_with_llm(x)
     except HTTPException as error:
-        if error.status_code == 503 and not llm_setting("LLM_API_KEY"):
-            raise HTTPException(
-                503,
-                (engine_error + " " if engine_error else "")
-                + "No translation provider is available. Add GOOGLE_TRANSLATE_API_KEY (recommended) or set "
-                  "TRANSLATION_ALLOW_UNOFFICIAL_GOOGLE=true for local testing in backend/.env.",
-            )
+        if engine_error:
+            raise HTTPException(503, engine_error + " (local translation engines unavailable)") from error
         raise
     result["provider"] = "llm"
     return result
@@ -820,10 +823,13 @@ async def chat_stream(
     db: Session = Depends(get_db),
     u = Depends(current_user),
 ):
-    key = llm_setting("LLM_API_KEY")
-    if not key:
-        raise HTTPException(503, "Add LLM_API_KEY to backend/.env")
-    base = llm_setting("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    from ..local_llm import LocalModelError, ollama_base
+
+    key = llm_setting("LLM_API_KEY") or "ollama"
+    try:
+        base = ollama_base() + "/v1"  # local Ollama only; non-local hosts are refused
+    except LocalModelError as error:
+        raise HTTPException(503, str(error)) from error
     model = llm_models()[0]
 
     conversation = (

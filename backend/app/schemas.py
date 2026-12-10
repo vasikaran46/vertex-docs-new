@@ -28,7 +28,7 @@ class ChatTurn(BaseModel):
     content:str=Field(min_length=1,max_length=12000)
 class ChatIn(BaseModel):
     message:str=Field(min_length=1,max_length=12000)
-    language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","tanglish"]="en"
+    language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","mr","gu","pa","or","as","tanglish"]="en"
     conversation_id:int|None=None
     context:str|None=Field(default=None,max_length=12000)
     image_data:str|None=Field(default=None,max_length=6000000)
@@ -36,17 +36,17 @@ class ChatIn(BaseModel):
     history:list[ChatTurn]=Field(default_factory=list,max_length=12)
 class DocumentChatIn(BaseModel):
     message:str=Field(min_length=1,max_length=12000)
-    language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","tanglish"]="en"
+    language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","mr","gu","pa","or","as","tanglish"]="en"
     history:list[ChatTurn]=Field(default_factory=list,max_length=12)
 class DocumentLanguageIn(BaseModel):
-    language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","tanglish"]="en"
+    language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","mr","gu","pa","or","as","tanglish"]="en"
 class DocumentTranslationIn(BaseModel):
-    source_language:Literal["auto","en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","tanglish"]="auto"
-    target_language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","tanglish"]
+    source_language:Literal["auto","en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","mr","gu","pa","or","as","tanglish"]="auto"
+    target_language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","mr","gu","pa","or","as","tanglish"]
 class TranslationIn(BaseModel):
     text:str=Field(min_length=1,max_length=20000)
-    source_language:Literal["auto","en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","tanglish"]="auto"
-    target_language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","tanglish"]
+    source_language:Literal["auto","en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","mr","gu","pa","or","as","tanglish"]="auto"
+    target_language:Literal["en","ta","hi","ml","te","kn","ja","de","sa","bn","fr","es","mr","gu","pa","or","as","tanglish"]
 class HumanizeIn(BaseModel):
     text:str=Field(min_length=1,max_length=20000)
     writing_style:Literal["simple","professional","conversational","academic"]="simple"
@@ -100,6 +100,7 @@ class ChatMessageOut(BaseModel):
     language: str | None = None
     document_id: int | None = None
     attachment_name: str | None = None
+    meta: dict | None = None
     created_at: datetime
     class Config:
         from_attributes = True

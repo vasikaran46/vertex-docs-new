@@ -1,86 +1,35 @@
-const API_BASE =
-  import.meta.env.VITE_API_URL || "http://localhost:8000";
+// Client for the offline local-AI utility endpoints (backend/app/routers/local_ai.py).
+import { API, apiJson } from '../lib/api';
 
-export async function checkLocalAI() {
-  const response = await fetch(
-    `${API_BASE}/api/local-ai/health`
-  );
+export type ModelHealth = {
+  ready: boolean;
+  components: Record<string, { available: boolean; detail?: string; model?: string }>;
+};
 
-  if (!response.ok) {
-    throw new Error("Unable to connect to local AI");
-  }
-
+export async function checkLocalAI(deep = false): Promise<ModelHealth> {
+  const response = await fetch(`${API}/api/models/health?deep=${deep}`);
+  if (!response.ok) throw new Error('Unable to reach the local model health check.');
   return response.json();
 }
 
-export async function summarizeDocument(text: string) {
-  const response = await fetch(
-    `${API_BASE}/api/local-ai/summarize`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ text }),
-    }
-  );
-
-  if (!response.ok) {
-    throw new Error("Summarization failed");
-  }
-
-  return response.json();
+export function translateText(token: string, text: string, target_language: string, source_language = 'auto') {
+  return apiJson<{ translation: string; engine: string; warnings: string[] }>('/api/local-ai/translate', token, {
+    method: 'POST',
+    body: JSON.stringify({ text, source_language, target_language }),
+  });
 }
 
-export async function askDocument(
-  text: string,
-  question: string
-) {
-  const response = await fetch(
-    `${API_BASE}/api/local-ai/ask`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        text,
-        question,
-        top_k: 4,
-      }),
-    }
-  );
-
-  if (!response.ok) {
-    throw new Error("Document question failed");
-  }
-
-  return response.json();
+export function detectLanguage(token: string, text: string) {
+  return apiJson<{ language: string; name: string }>('/api/local-ai/detect-language', token, {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
 }
 
-export async function translateTanglish(
-  text: string,
-  source_language = "English",
-  target_language = "Tanglish"
-) {
-  const response = await fetch(
-    `${API_BASE}/api/local-ai/translate-tanglish`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        text,
-        source_language,
-        target_language,
-      }),
-    }
+export function retrievePassages(token: string, question: string, session_id: number, top_k = 6) {
+  return apiJson<{ passages: Array<{ filename: string; page: number | null; text: string; score: number }> }>(
+    '/api/local-ai/retrieve',
+    token,
+    { method: 'POST', body: JSON.stringify({ question, session_id, top_k }) }
   );
-
-  if (!response.ok) {
-    throw new Error("Translation failed");
-  }
-
-  return response.json();
 }

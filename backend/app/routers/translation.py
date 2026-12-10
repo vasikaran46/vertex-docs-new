@@ -4,9 +4,9 @@ import time
 from fastapi import APIRouter, Depends
 
 from ..security import current_user
-from ..translation_engine import GOOGLE_CODES, FLORES_CODES, ARGOS_CODES, configured_providers, probe_providers, provider_order
+from ..translation_engine import FLORES_CODES, probe_providers, provider_order
 from ..translation_quality import PROBE_SOURCE_FOR_ENGLISH, PROBE_TEXT, verify_probe
-from .ai import LANGUAGE_NAMES, ai_completion, llm_models, llm_setting
+from .ai import LANGUAGE_NAMES, ai_completion
 
 router = APIRouter(prefix="/api/translation", tags=["Translation"])
 
@@ -16,24 +16,29 @@ _CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
 CACHE_SECONDS = 600
 
 
-def _provider_state() -> tuple[bool, str, str]:
-    key = llm_setting("LLM_API_KEY")
-    base = llm_setting("LLM_BASE_URL", "https://api.openai.com/v1")
-    return bool(key), ",".join(llm_models()), base
+async def _local_engines() -> dict:
+    """Ask the local services which translation engines are really up right now."""
+    from .. import local_llm
+    from ..language_service import indictrans_health
+    try:
+        it2 = await indictrans_health()
+    except Exception as error:  # noqa: BLE001 - reported to the user below
+        it2 = {"available": False, "detail": str(error)}
+    try:
+        qwen = local_llm.model_installed(local_llm.chat_model(), await local_llm.list_models())
+    except Exception:  # noqa: BLE001
+        qwen = False
+    return {"indictrans2": it2, "qwen": bool(qwen), "model": local_llm.chat_model()}
 
 
 async def _probe(code: str) -> dict:
     name = LANGUAGE_NAMES[code]
-    if code == "en":
-        system = f"Translate the user's text into {name}. Return only the translation."
-        text = PROBE_SOURCE_FOR_ENGLISH
-    else:
-        system = f"Translate the user's text into {name}. Return only the translation."
-        text = PROBE_TEXT
+    system = f"Translate the user's text into {name}. Return only the translation."
+    text = PROBE_SOURCE_FOR_ENGLISH if code == "en" else PROBE_TEXT
     try:
         output = await ai_completion([{"role": "system", "content": system}, {"role": "user", "content": text}])
-    except Exception as error:  # HTTPException from the provider or network failure
-        detail = getattr(error, "detail", None) or "The provider could not be reached."
+    except Exception as error:  # HTTPException from the local model
+        detail = getattr(error, "detail", None) or "The local model could not be reached."
         return {"code": code, "name": name, "status": "unavailable", "detail": str(detail)}
     ok, detail = verify_probe(code, output)
     return {"code": code, "name": name, "status": "available" if ok else "unavailable", "detail": detail}
@@ -41,63 +46,54 @@ async def _probe(code: str) -> dict:
 
 @router.get("/languages")
 async def languages(probe: bool = False, u=Depends(current_user)):
-    """List the supported languages. With probe=true each language is tested against the real provider."""
-    engines = configured_providers()
-    if engines:
-        # A dedicated translation engine is configured: no chat-model probing is needed.
-        def supported(code: str, engine: str) -> bool:
-            if code == "tanglish":
-                return engine in {"google", "google_free"}
-            return {"google": code in GOOGLE_CODES, "google_free": code in GOOGLE_CODES,
-                    "indictrans": code in FLORES_CODES, "argos": code in ARGOS_CODES}.get(engine, False)
+    """List supported languages with the local engine that serves each one.
 
-        items = []
-        for code in [*INITIAL_LANGUAGES, "tanglish"]:
-            usable = [engine for engine in engines if supported(code, engine)]
-            if usable:
-                items.append({"code": code, "name": LANGUAGE_NAMES[code], "status": "available",
-                              "detail": f"Translated with {usable[0].replace('_', ' ')}."})
-            elif llm_setting("LLM_API_KEY"):
-                items.append({"code": code, "name": LANGUAGE_NAMES[code], "status": "unverified",
-                              "detail": "No translation engine covers this language; the chat model will be used."})
-            else:
-                items.append({"code": code, "name": LANGUAGE_NAMES[code], "status": "unavailable",
-                              "detail": "None of the configured translation engines supports this language."})
-        return {"provider_configured": True, "model": "engines: " + ", ".join(engines), "engines": engines,
-                "probed": False, "languages": items}
-    configured, model, base = _provider_state()
-    if not configured:
-        return {
-            "provider_configured": False, "model": model, "probed": False,
-            "languages": [
-                {"code": code, "name": LANGUAGE_NAMES[code], "status": "unavailable",
-                 "detail": "No translation engine is configured. Add GOOGLE_TRANSLATE_API_KEY (recommended) to backend/.env — see docs/TRANSLATION.md."}
-                for code in INITIAL_LANGUAGES
-            ],
-        }
-    if not probe:
-        return {
-            "provider_configured": True, "model": model, "probed": False,
-            "languages": [
-                {"code": code, "name": LANGUAGE_NAMES[code], "status": "unverified",
-                 "detail": "Provider is configured. Run the availability check to verify this language."}
-                for code in INITIAL_LANGUAGES
-            ],
-        }
-    cache_key = (base, model)
-    cached = _CACHE.get(cache_key)
-    if cached and time.time() - cached[0] < CACHE_SECONDS:
-        results = cached[1]
-    else:
+    Indian languages use IndicTrans2 (en->Indic) when its local service is up; other
+    languages use the local Qwen model. Nothing here calls an online service.
+    """
+    state = await _local_engines()
+    it2 = state["indictrans2"]
+    it2_up = bool(it2.get("en_to_indic") or it2.get("available"))
+    codes = [*INITIAL_LANGUAGES, *[c for c in FLORES_CODES if c not in INITIAL_LANGUAGES and c in LANGUAGE_NAMES], "tanglish"]
+    items = []
+    for code in codes:
+        name = LANGUAGE_NAMES.get(code, code)
+        indic = code in FLORES_CODES and code != "en"
+        if code == "en":
+            ok = state["qwen"] or it2_up
+            items.append({"code": code, "name": name, "status": "available" if ok else "unavailable",
+                          "detail": "Source language; Indian-language to English uses the local Qwen model." if ok
+                          else "Start Ollama with the local Qwen model."})
+        elif (indic or code == "tanglish") and it2_up:
+            detail = "Translated locally with IndicTrans2." if indic else "IndicTrans2 Tamil + local transliteration."
+            items.append({"code": code, "name": name, "status": "available", "detail": detail})
+        elif state["qwen"]:
+            items.append({"code": code, "name": name, "status": "unverified",
+                          "detail": f"Translated locally by {state['model']} (lower quality than IndicTrans2)."
+                          + ("" if not indic else " IndicTrans2 service is not running.")})
+        else:
+            items.append({"code": code, "name": name, "status": "unavailable",
+                          "detail": "No local translation engine is running. Start Ollama and the IndicTrans2 service."})
+    engines = (["indictrans2"] if it2_up else []) + (["qwen (local)"] if state["qwen"] else [])
+    if probe and state["qwen"]:
+        unverified = [item for item in items if item["status"] == "unverified"]
         semaphore = asyncio.Semaphore(2)
 
         async def run(code: str) -> dict:
             async with semaphore:
                 return await _probe(code)
 
-        results = await asyncio.gather(*(run(code) for code in INITIAL_LANGUAGES))
-        _CACHE[cache_key] = (time.time(), results)
-    return {"provider_configured": True, "model": model, "probed": True, "languages": results}
+        key = ("local", state["model"])
+        cached = _CACHE.get(key)
+        if cached and time.time() - cached[0] < CACHE_SECONDS:
+            results = cached[1]
+        else:
+            results = await asyncio.gather(*(run(item["code"]) for item in unverified))
+            _CACHE[key] = (time.time(), results)
+        by_code = {r["code"]: r for r in results}
+        items = [by_code.get(item["code"], item) for item in items]
+    return {"provider_configured": bool(engines), "model": "engines: " + (", ".join(engines) or "none"),
+            "engines": engines, "probed": probe, "languages": items}
 
 
 @router.get("/diagnostics")
@@ -108,5 +104,5 @@ async def translation_diagnostics(u=Depends(current_user)):
         "order": provider_order(),
         "providers": providers,
         "active": next((item["provider"] for item in providers if item.get("working")), None),
-        "llm_configured": bool(llm_setting("LLM_API_KEY")),
+        "llm_configured": True,
     }

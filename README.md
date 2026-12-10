@@ -1,51 +1,65 @@
-# VERTEX DOCS — Full-stack starter
+# VERTEX DOCS
 
-React + TypeScript + Vite frontend; FastAPI backend.
+React + TypeScript + Vite frontend; FastAPI backend. **All AI runs offline on your own computer**: no OpenAI,
+Anthropic, Gemini, Google Translate or other cloud API is used for chat, translation, embeddings, OCR or speech.
 
-## Included
-- Persistent signup/login, JWT-protected API, profile preferences, and owner-scoped document access. Creating an account signs you in immediately; after signing out, use the same email and password to return. Multiple people can keep separate accounts on one device, and each account only sees its own documents.
-- Vertex Assistant Chat History & Persistence: Full SQLite/PostgreSQL persistence for chatbot sessions and message history via JWT-protected `/api/chat/sessions` endpoints. Conversations persist across page refreshes, pop-up toggling, and re-login, with complete privacy isolation across accounts.
-- Document upload/list/download/delete.
-- Working PDF info, merge, split, rotate, remove/extract pages, protect/unlock, text extraction and content-stream compression endpoints.
-- AI Documents: summarize a selected workspace file, ask context-aware questions, and translate PDF/DOCX/TXT/Markdown files into any of 12 languages plus Tanglish. AI actions need `LLM_API_KEY`.
-- Browser voice input and speech playback for chat and document responses, using the language selected in the workspace. Available voices depend on the browser and operating system.
-- Six editable PDF templates (resume, cover letter, business letter, meeting notes, proposal, invoice), with layout/color options and an optional resume photo.
-- Searchable, type-filtered document history with private download, delete, and AI actions.
-- 72-tool catalogue with backend availability clearly labeled.
-- Forest, Rose, Graphite, Cocoa, Amber and Ocean palettes, each with a soft Light/Dark mode; language and six companion choices are saved to account preferences.
-- Configurable character companion and friendly operation messages; the global assistant bubble is hidden on AI Documents, where the companion is part of the document chat experience.
-- Modular folders and feature-status documentation.
+## Local AI stack
 
-## Run backend (PowerShell)
+| Part | Model / tool | Runs in | Needed for |
+|---|---|---|---|
+| Chat + answers | Qwen 2.5 3B (`qwen2.5:3b`) | Ollama | Assistant chat, RAG answers, summaries |
+| Embeddings | BGE-M3 (`bge-m3`) | Ollama | Multilingual document search (e.g. Tamil question on an English PDF) |
+| Translation | IndicTrans2 en→Indic 200M | WSL (Linux) service on port 7861 | Tamil, Hindi, Telugu, Malayalam, Kannada, Bengali, Marathi, Gujarati, Punjabi, Odia, Assamese answers; Tanglish (IndicTrans2 Tamil + transliteration) |
+| OCR | Tesseract | Windows | Scanned PDFs and images |
+| Voice input (optional) | faster-whisper `small` | backend | Microphone button |
+
+Indian-language → English uses the local Qwen model (no IndicTrans2 indic→en checkpoint is installed). If IndicTrans2
+is not running, the chat still works and Qwen answers in the chosen language directly, with a visible warning.
+Model status is shown in the assistant header and at `http://127.0.0.1:8000/api/models/health?deep=true`.
+
+## Features
+- Vertex Assistant: streaming chat with stop, copy, regenerate and listen; persistent chat history (new / rename / delete) stored in SQLite.
+- Document Q&A (RAG): PDF, scanned PDF, DOCX, TXT/MD, CSV, PPTX, XLSX, PNG/JPG → text + OCR → page-aware chunks → BGE-M3 → retrieval → Qwen answer with **[n] citations** (file + page/slide/sheet). Questions the documents do not answer are refused instead of guessed. Multiple documents per chat, duplicate detection, re-index and remove.
+- Tables: spreadsheet rows/columns and PDF/DOCX/PPTX tables are kept; totals, averages, max/min and per-group sums are computed from the real data.
+- 12 languages + Tanglish with auto-detection; slash commands `/summarize`, `/translate <language>`, `/convert <format>`, `/clear`; file conversion (PDF, DOCX, TXT, PPTX, XLSX, PNG).
+- Persistent signup/login (local accounts, JWT), owner-scoped documents, PDF tools, templates, document history, themes and companion characters.
+
+## First-time setup (Windows, PowerShell)
+
+Install these first:
+1. **Python 3.11** (python.org, tick "Add to PATH") and **Node.js 20 LTS**.
+2. **Ollama**: https://ollama.com/download
+3. **Tesseract OCR**: `winget install UB-Mannheim.TesseractOCR`
+4. **WSL with Ubuntu** (for IndicTrans2): `wsl --install -d Ubuntu-22.04`, reboot, create the Linux user, then inside Ubuntu run `sudo apt update && sudo apt install -y python3-venv python3-pip`.
+
+Then, from the project folder:
+
 ```powershell
-cd backend
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-Copy-Item .env.example .env
-uvicorn app.main:app --reload --reload-dir app --port 8000
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -WithIndicTrans2 -WithOcrLanguages
 ```
-API docs: http://localhost:8000/docs
 
-## Run frontend
+This creates `backend\.venv`, installs Python and npm packages, writes `backend\.env` (with a new random `SECRET_KEY`) and
+`frontend\.env`, pulls `qwen2.5:3b` and `bge-m3` into Ollama, installs Tesseract language data, and sets up IndicTrans2 in
+WSL (downloads the ~1 GB model once). Anything already installed is skipped. Add `-WithSpeech` for offline voice input.
+Downloads only happen during setup; at run time every model is loaded from disk.
+
+## Start
+
 ```powershell
-cd frontend
-npm install
-Copy-Item .env.example .env
-npm run dev
+powershell -ExecutionPolicy Bypass -File scripts\start.ps1
 ```
-Open http://localhost:5173
 
-Add `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` to `backend/.env`.
-SQLite is used locally. PostgreSQL can be configured through `DATABASE_URL`.
+or double-click `run-all.bat`. It starts Ollama (if needed), IndicTrans2 in WSL, the backend (http://127.0.0.1:8000,
+API docs at `/docs`) and the frontend (http://localhost:5173) in separate windows. Single parts:
+`scripts\start.ps1 -Only backend|frontend|indictrans|ollama`, or `start-backend.bat`, `start-frontend.bat`, `start-indictrans.bat`.
 
-## Enable OCR languages (Windows)
-OCR requires Tesseract. Install it and the 12 higher-accuracy language models, then restart the backend:
-```powershell
-winget install UB-Mannheim.TesseractOCR
-.\backend\scripts\install_ocr_languages.ps1
-```
-The installer places language data under `%LOCALAPPDATA%\VertexOCR\tessdata`. The OCR language picker only shows models detected by the backend.
+Configuration lives in `backend\.env` (see `backend\.env.example`: models, RAG chunk size / top-k / score threshold,
+IndicTrans2 URL, OCR, Whisper). `frontend\.env` keeps `VITE_OFFLINE_MODE=true` so the app never contacts Supabase or
+browser cloud speech services. Never commit `.env` files, `backend\vertex_docs.db` or `backend\storage` (they are git-ignored).
+
+## OCR languages
+`setup.ps1 -WithOcrLanguages` (or `.\backend\scripts\install_ocr_languages.ps1`) installs Tesseract data for English and the
+Indian languages under `%LOCALAPPDATA%\VertexOCR\tessdata`. The OCR language picker only shows models the backend detects.
 
 ## Connect the backend to Supabase Postgres
 
@@ -73,11 +87,11 @@ This app currently uses its own JWT authentication and connects to Postgres from
 See [Supabase's Postgres connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres) for connection modes and connection-string details.
 
 ## Tests
-Run the backend API tests with:
+The tests are hermetic (they never call Ollama or IndicTrans2). Run them with:
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ## Important
-These are original Vertex Docs templates, not downloaded Canva assets. Translation produces translated text, not a layout-preserving replacement PDF. Speech uses built-in browser/OS speech support rather than a hosted voice service. This does not claim all 72 processing tools are production-complete; unavailable catalog tools remain marked as requiring an engine. See [docs/FEATURE_STATUS.md](docs/FEATURE_STATUS.md).
+These are original Vertex Docs templates, not downloaded Canva assets. Translation produces translated text, not a layout-preserving replacement PDF. Voice input uses the local Whisper model; "Listen" uses only voices installed on the device (add Indian-language voices in Windows Settings → Time & language → Speech). This does not claim all 72 processing tools are production-complete; unavailable catalog tools remain marked as requiring an engine. See [docs/FEATURE_STATUS.md](docs/FEATURE_STATUS.md).

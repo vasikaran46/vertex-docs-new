@@ -1,0 +1,10 @@
+# Packages for the local IndicTrans2 service (Linux / WSL environment, not the backend venv).
+# torch is installed separately from the CPU wheel index by setup_indictrans2.sh.
+transformers==4.53.2
+IndicTransToolkit==1.1.1
+sentencepiece>=0.2
+sacremoses>=0.1
+huggingface_hub>=0.23,<1
+fastapi>=0.115
+uvicorn>=0.30
+pydantic>=2.7

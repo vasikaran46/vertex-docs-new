@@ -12,6 +12,11 @@ os.environ["SECRET_KEY"]="vertex-test-secret-key"
 os.environ["LLM_API_KEY"]=""
 os.environ["VERTEX_IGNORE_ENV_FILE"]="1"
 os.environ["STORAGE_DIR"]=(TEST_DIRECTORY/"storage").as_posix()
+# Hermetic tests: the local AI services are never reached unless a test mocks them.
+# (Port 9 on 127.0.0.1 refuses connections immediately.)
+os.environ["OLLAMA_BASE_URL"]="http://127.0.0.1:9"
+os.environ["INDICTRANS_URL"]="http://127.0.0.1:9/translate"
+os.environ["TRANSLATION_PROVIDERS"]="indictrans,llm"
 
 from fastapi.testclient import TestClient
 from app.main import app

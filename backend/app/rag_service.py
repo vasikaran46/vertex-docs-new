@@ -320,3 +320,195 @@ async def build_rag_context(
     meta["retrieved_chunks"] = len(parts)
     meta["embedding_model"] = get_embedding_config()["model"]
     return "\n\n---\n\n".join(parts), meta
+
+
+# =========================================================================== attachment RAG
+# Page-aware chunking + BGE-M3 embeddings for chatbot attachments (multi-document retrieval).
+from . import local_llm  # noqa: E402
+
+
+def _int_setting(name: str, default: int) -> int:
+    try:
+        return int(local_llm.setting(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _float_setting(name: str, default: float) -> float:
+    try:
+        return float(local_llm.setting(name, str(default)))
+    except ValueError:
+        return default
+
+
+def rag_settings() -> dict[str, Any]:
+    return {
+        "chunk_size": _int_setting("RAG_CHUNK_SIZE", 1000),
+        "chunk_overlap": _int_setting("RAG_CHUNK_OVERLAP", 150),
+        "top_k": _int_setting("RAG_TOP_K", 6),
+        "min_score": _float_setting("RAG_MIN_SCORE", 0.40),
+        "max_chunks": _int_setting("RAG_MAX_CHUNKS_PER_DOC", 2000),
+    }
+
+
+def chunk_segments(segments: list[dict[str, Any]], size: int | None = None, overlap: int | None = None) -> list[dict[str, Any]]:
+    """Split extracted segments into chunks that never cross a page / slide / sheet boundary."""
+    cfg = rag_settings()
+    size = size or cfg["chunk_size"]
+    overlap = cfg["chunk_overlap"] if overlap is None else overlap
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        if seg.get("kind") == "table":
+            lines = text.split("\n")
+            header, rows = lines[0], lines[1:]
+            buf: list[str] = []
+            length = len(header)
+            for row in rows:
+                if buf and length + len(row) + 1 > size:
+                    out.append({"page": seg.get("page"), "section": seg.get("label"), "text": header + "\n" + "\n".join(buf)})
+                    buf, length = [], len(header)
+                buf.append(row)
+                length += len(row) + 1
+            if buf or not rows:
+                out.append({"page": seg.get("page"), "section": seg.get("label"), "text": header + ("\n" + "\n".join(buf) if buf else "")})
+            continue
+        pieces = chunk_text(text, size=size, overlap=overlap) if len(text) > size else [text]
+        for piece in pieces:
+            out.append({"page": seg.get("page"), "section": seg.get("label"), "text": piece})
+    return out[: cfg["max_chunks"]]
+
+
+def _embed_input(filename: str, chunk: dict[str, Any]) -> str:
+    return f"{filename} | {chunk.get('section') or ''}\n{chunk['text']}"
+
+
+def attachment_chunk_count(db: Session, owner_id: int, attachment_id: str) -> int:
+    return (
+        db.query(DocumentChunk.id)
+        .filter_by(owner_id=owner_id, source_type="attachment", source_key=attachment_id, embedding_model=local_llm.embed_model())
+        .count()
+    )
+
+
+async def index_attachment(db: Session, record: dict[str, Any], force: bool = False) -> int:
+    """Embed an attachment's chunks with BGE-M3 and store them in the local vector table."""
+    from .chatbot.attachments import update_attachment
+
+    attachment_id = record["id"]
+    owner_id = record["owner_id"]
+    if not force:
+        existing = attachment_chunk_count(db, owner_id, attachment_id)
+        if existing:
+            if record.get("status") != "ready":
+                update_attachment(attachment_id, status="ready", chunk_count=existing, error=None)
+            return existing
+    segments = record.get("segments")
+    if segments is None:  # legacy record: only flat text
+        segments = [{"page": None, "label": "Document", "text": record.get("extracted_text", "")}]
+    chunks = chunk_segments(segments)
+    if not chunks:
+        update_attachment(attachment_id, status="empty", chunk_count=0, error=record.get("error") or "No readable text to index.")
+        return 0
+    update_attachment(attachment_id, status="indexing")
+    vectors: list[list[float]] = []
+    try:
+        for i in range(0, len(chunks), 16):
+            batch = chunks[i : i + 16]
+            vecs = await local_llm.embed([_embed_input(record["filename"], c) for c in batch])
+            vectors.extend(_normalize([float(x) for x in v]) for v in vecs)
+    except local_llm.LocalModelError as error:
+        update_attachment(attachment_id, status="failed", error=f"Embedding failed: {error}")
+        raise
+    model = local_llm.embed_model()
+    db.query(DocumentChunk).filter_by(owner_id=owner_id, source_type="attachment", source_key=attachment_id).delete()
+    db.add_all(
+        DocumentChunk(
+            document_id=None,
+            owner_id=owner_id,
+            source_type="attachment",
+            source_key=attachment_id,
+            chunk_index=idx,
+            page=chunk.get("page"),
+            section=(chunk.get("section") or "")[:255],
+            text=chunk["text"],
+            embedding=vec,
+            embedding_model=model,
+        )
+        for idx, (chunk, vec) in enumerate(zip(chunks, vectors))
+    )
+    db.commit()
+    update_attachment(attachment_id, status="ready", chunk_count=len(chunks), error=None, embedding_model=model)
+    return len(chunks)
+
+
+def delete_attachment_index(db: Session, owner_id: int, attachment_id: str) -> int:
+    count = db.query(DocumentChunk).filter_by(owner_id=owner_id, source_type="attachment", source_key=attachment_id).delete()
+    db.commit()
+    return count
+
+
+_TOKEN = re.compile(r"[\wऀ-෿]{3,}|\d+(?:[.,]\d+)?")
+_STOP = {"the", "and", "what", "which", "with", "from", "that", "this", "does", "about", "document", "file", "pdf", "tell", "please", "give", "are", "how", "for", "was", "were", "is"}
+
+
+async def retrieve_attachments(
+    db: Session,
+    *,
+    owner_id: int,
+    records: list[dict[str, Any]],
+    queries: list[str],
+    top_k: int | None = None,
+) -> list[dict[str, Any]]:
+    """Semantic (BGE-M3) + light lexical retrieval across several attachments."""
+    cfg = rag_settings()
+    top_k = top_k or cfg["top_k"]
+    by_id = {r["id"]: r for r in records}
+    if not by_id or not queries:
+        return []
+    rows = (
+        db.query(DocumentChunk)
+        .filter(
+            DocumentChunk.owner_id == owner_id,
+            DocumentChunk.source_type == "attachment",
+            DocumentChunk.source_key.in_(list(by_id)),
+            DocumentChunk.embedding_model == local_llm.embed_model(),
+        )
+        .all()
+    )
+    if not rows:
+        return []
+    q_vecs = [_normalize([float(x) for x in v]) for v in await local_llm.embed(queries)]
+    terms = {t.lower() for q in queries for t in _TOKEN.findall(q)} - _STOP
+    scored: list[dict[str, Any]] = []
+    for row in rows:
+        emb = row.embedding if isinstance(row.embedding, list) else []
+        if not emb:
+            continue
+        semantic = max(sum(a * b for a, b in zip(q, emb)) for q in q_vecs)
+        lower = row.text.lower()
+        lexical = min(0.12, 0.03 * sum(1 for t in terms if t in lower))
+        scored.append(
+            {
+                "attachment_id": row.source_key,
+                "filename": by_id[row.source_key]["filename"],
+                "page": row.page,
+                "section": row.section,
+                "chunk_index": row.chunk_index,
+                "text": row.text,
+                "semantic_score": round(semantic, 4),
+                "score": round(semantic + lexical, 4),
+            }
+        )
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    selected = scored[:top_k]
+    # Multi-document questions: make sure every document's best passage is represented.
+    if len(by_id) > 1:
+        for att_id in by_id:
+            if not any(s["attachment_id"] == att_id for s in selected):
+                best = next((s for s in scored if s["attachment_id"] == att_id), None)
+                if best and best["semantic_score"] >= cfg["min_score"] - 0.08:
+                    selected.append(best)
+    return selected

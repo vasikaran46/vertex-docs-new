@@ -55,12 +55,27 @@ const MIN_WIDTH = 380;
 const MIN_HEIGHT = 500;
 const DRAG_OFFSET_STORAGE_KEY = 'vertex_assistant_drag_offset_v3';
 
+export interface SourceRef {
+  n: number;
+  attachment_id: string;
+  filename: string;
+  page?: number | null;
+  section?: string | null;
+  score?: number;
+  cited?: boolean;
+  snippet?: string;
+}
+
 export interface ChatMessage {
   id?: number;
   role: 'user' | 'assistant';
   text: string;
   created_at?: string;
   isStreaming?: boolean;
+  status?: string;
+  warnings?: string[];
+  sources?: SourceRef[];
+  meta?: Record<string, any>;
   artifacts?: DownloadCardProps[];
   downloadCard?: DownloadCardProps;
 }
@@ -79,7 +94,27 @@ export interface AttachmentInfo {
   is_image?: boolean;
   is_scanned?: boolean;
   text_preview?: string;
+  status?: string;
+  page_count?: number | null;
+  table_count?: number;
+  chunk_count?: number;
+  ocr_pages?: number[];
+  warnings?: string[];
+  error?: string | null;
+  duplicate?: boolean;
 }
+
+// Languages the offline chat pipeline supports (IndicTrans2 / BGE-M3 / Qwen).
+const CHAT_LANGUAGE_CODES = ['auto', 'en', 'ta', 'hi', 'te', 'ml', 'kn', 'bn', 'mr', 'gu', 'pa', 'or', 'as', 'tanglish'];
+
+type HealthComponent = { available: boolean; detail?: string; model?: string };
+const HEALTH_LABELS: [string, string][] = [
+  ['qwen', 'Qwen 2.5'],
+  ['bge_m3', 'BGE-M3'],
+  ['indictrans2', 'IndicTrans2'],
+  ['tanglish_lora', 'Tanglish LoRA'],
+  ['ocr', 'OCR'],
+];
 
 interface VertexAssistantProps {
   api: string;
@@ -153,6 +188,13 @@ export function VertexAssistant({
     note?: string;
   }>>([]);
   const [conversionBusy, setConversionBusy] = useState(false);
+  const [sessionDocs, setSessionDocs] = useState<AttachmentInfo[]>([]);
+  const [modelHealth, setModelHealth] = useState<Record<string, HealthComponent> | null>(null);
+  const chatLanguages: [string, string][] = [
+    ['auto', 'Auto-detect'],
+    ...languages.filter(([code]) => CHAT_LANGUAGE_CODES.includes(code)),
+  ];
+  const effectiveLanguage = CHAT_LANGUAGE_CODES.includes(language) ? language : 'auto';
 
   // Document picker & drag-and-drop state
   const [showDocPicker, setShowDocPicker] = useState(false);
@@ -563,6 +605,83 @@ export function VertexAssistant({
 
   const storageKey = `vd_chat_active_session_${getUserIdFromToken(token)}`;
 
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await fetch(`${api}/api/models/health?deep=false`);
+        if (res.ok && alive) setModelHealth((await res.json()).components);
+      } catch {
+        if (alive) setModelHealth(null);
+      }
+    };
+    void load();
+    const timer = setInterval(load, 60000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [api]);
+
+  const loadSessionDocs = async (sessionId: number | null) => {
+    if (!token || !sessionId) {
+      setSessionDocs([]);
+      return;
+    }
+    try {
+      const res = await fetch(`${api}/api/chat/sessions/${sessionId}/attachments`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) setSessionDocs(await res.json());
+    } catch {}
+  };
+
+  const ensureSession = async (): Promise<number | null> => {
+    if (activeChatId) return activeChatId;
+    if (!token) return null;
+    const res = await fetch(`${api}/api/chat/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ title: 'New chat' }),
+    });
+    if (!res.ok) return null;
+    const created = await res.json();
+    setActiveChatId(created.id);
+    try {
+      localStorage.setItem(storageKey, String(created.id));
+    } catch {}
+    setConversations((prev) => [created, ...prev]);
+    return created.id as number;
+  };
+
+  const detachDoc = async (doc: AttachmentInfo) => {
+    if (!token || !activeChatId) return;
+    const res = await fetch(`${api}/api/chat/sessions/${activeChatId}/attachments/${doc.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      setSessionDocs((prev) => prev.filter((d) => d.id !== doc.id));
+      if (activeAttachment?.id === doc.id) setActiveAttachment(null);
+    }
+  };
+
+  const reindexDoc = async (doc: AttachmentInfo) => {
+    if (!token) return;
+    setNotice(`Re-indexing ${doc.filename}…`);
+    const res = await fetch(`${api}/api/chat/attachments/${doc.id}/reindex`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      const updated = (await res.json()) as AttachmentInfo;
+      setSessionDocs((prev) => prev.map((d) => (d.id === doc.id ? updated : d)));
+      setNotice(`${doc.filename}: ${updated.status}`);
+    } else {
+      setErrorMsg(await parseErrorMessage(res));
+    }
+  };
+
   const loadConversations = async () => {
     if (!token) return;
     setHistoryBusy(true);
@@ -607,6 +726,7 @@ export function VertexAssistant({
     } catch {}
     setErrorMsg('');
     setHistoryOpenNarrow(false);
+    void loadSessionDocs(convId);
     try {
       const res = await fetch(`${api}/api/chat/sessions/${convId}`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -638,6 +758,8 @@ export function VertexAssistant({
               created_at: m.created_at,
               downloadCard,
               artifacts: artifacts.length > 0 ? artifacts : undefined,
+              sources: Array.isArray(m.meta?.sources) ? m.meta.sources : undefined,
+              meta: m.meta || undefined,
             };
           })
         );
@@ -652,6 +774,7 @@ export function VertexAssistant({
     setMessages([]);
     setErrorMsg('');
     setActiveAttachment(null);
+    setSessionDocs([]);
     try {
       localStorage.removeItem(storageKey);
     } catch {}
@@ -752,7 +875,7 @@ export function VertexAssistant({
     }
 
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    const allowed = ['pdf', 'docx', 'txt', 'md', 'pptx', 'xlsx', 'png', 'jpg', 'jpeg', 'webp'];
+    const allowed = ['pdf', 'docx', 'txt', 'md', 'csv', 'pptx', 'xlsx', 'xlsm', 'png', 'jpg', 'jpeg', 'webp'];
     if (!allowed.includes(ext)) {
       setErrorMsg(`Unsupported file type ".${ext}". Supported: ${allowed.join(', ').toUpperCase()}`);
       return;
@@ -761,13 +884,17 @@ export function VertexAssistant({
     setAttachmentUploading(true);
     setErrorMsg('');
 
-    const form = new FormData();
-    form.append('file', file);
-    if (activeChatId) {
-      form.append('conversation_id', String(activeChatId));
-    }
-
     try {
+      const sessionId = await ensureSession();
+      const form = new FormData();
+      form.append('file', file);
+      if (sessionId) {
+        form.append('conversation_id', String(sessionId));
+      }
+      if (effectiveLanguage !== 'auto' && effectiveLanguage !== 'tanglish') {
+        form.append('language', effectiveLanguage);
+      }
+      setNotice(`Reading and indexing ${file.name}…`);
       const res = await fetch(`${api}/api/chat/attachments`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
@@ -782,9 +909,15 @@ export function VertexAssistant({
 
       const att = (await res.json()) as AttachmentInfo;
       setActiveAttachment(att);
+      setSessionDocs((prev) => [att, ...prev.filter((d) => d.id !== att.id)]);
       const isImg = att.is_image || ['png', 'jpg', 'jpeg', 'webp'].includes(ext);
       setConversionFormat(isImg ? 'pdf' : ext === 'pdf' ? 'docx' : 'pdf');
-      setNotice(`Attached ${file.name}`);
+      if (att.error) setErrorMsg(`${att.filename}: ${att.error}`);
+      setNotice(
+        att.duplicate
+          ? `${file.name} was already uploaded — reusing its index.`
+          : `Attached ${file.name}${att.page_count ? ` · ${att.page_count} pages` : ''}${att.ocr_pages?.length ? ` · OCR on ${att.ocr_pages.length} page(s)` : ''}${att.table_count ? ` · ${att.table_count} table(s)` : ''}`
+      );
     } catch (err) {
       const msg = await getDiagnosticError(err);
       setErrorMsg(msg);
@@ -794,11 +927,11 @@ export function VertexAssistant({
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      void handleFileSelected(file);
-    }
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
+    void (async () => {
+      for (const f of files) await handleFileSelected(f);
+    })();
   };
 
   const openDocPicker = async () => {
@@ -841,7 +974,7 @@ export function VertexAssistant({
         },
         body: JSON.stringify({
           document_id: docId,
-          conversation_id: activeChatId,
+          conversation_id: await ensureSession(),
         }),
       });
 
@@ -853,6 +986,8 @@ export function VertexAssistant({
 
       const att = (await res.json()) as AttachmentInfo;
       setActiveAttachment(att);
+      setSessionDocs((prev) => [att, ...prev.filter((d) => d.id !== att.id)]);
+      if (att.error) setErrorMsg(`${att.filename}: ${att.error}`);
       const ext = att.filename.split('.').pop()?.toLowerCase() || '';
       const isImg = att.is_image || ['png', 'jpg', 'jpeg', 'webp'].includes(ext);
       setConversionFormat(isImg ? 'pdf' : ext === 'pdf' ? 'docx' : 'pdf');
@@ -959,6 +1094,12 @@ export function VertexAssistant({
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
+    // Keep whatever was generated so far (the server saves it too).
+    setMessages((prev) =>
+      prev
+        .map((m) => (m.isStreaming ? { ...m, isStreaming: false, status: undefined, text: m.text ? `${m.text}\n\n_(stopped)_` : '' } : m))
+        .filter((m) => m.role === 'user' || m.text.length > 0)
+    );
     setBusy(false);
   };
 
@@ -966,8 +1107,8 @@ export function VertexAssistant({
     if (messages.length < 2) return;
     const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
     if (!lastUserMsg) return;
-    setMessages((prev) => prev.filter((_, idx) => idx !== prev.length - 1));
-    await sendMessage(lastUserMsg.text);
+    setMessages((prev) => (prev[prev.length - 1]?.role === 'assistant' ? prev.slice(0, -1) : prev));
+    await sendMessage(lastUserMsg.text, undefined, { regenerate: true });
   };
 
   const handleRetryFailed = async () => {
@@ -988,7 +1129,7 @@ export function VertexAssistant({
     }
   };
 
-  const sendMessage = async (customPrompt?: string, action?: string) => {
+  const sendMessage = async (customPrompt?: string, action?: string, opts: { regenerate?: boolean } = {}) => {
     const textToSend = customPrompt !== undefined ? customPrompt : input;
     if (!textToSend.trim() && !activeAttachment) return;
     if (!token) {
@@ -999,7 +1140,7 @@ export function VertexAssistant({
     const trimmed = textToSend.trim();
     const isDocSpecific = /^(summarize|explain|key\s*points|translate|convert)\b/i.test(trimmed);
     const hasHistory = messages.some((m) => m.role === 'assistant');
-    if (!activeAttachment && !hasHistory && isDocSpecific && trimmed.length < 30 && !trimmed.startsWith('/')) {
+    if (!activeAttachment && !sessionDocs.length && !hasHistory && isDocSpecific && trimmed.length < 30 && !trimmed.startsWith('/')) {
       setErrorMsg('Please attach a document or ask a question first to summarize.');
       return;
     }
@@ -1010,18 +1151,21 @@ export function VertexAssistant({
     setErrorMsg('');
     setLastFailedPrompt(textToSend);
 
-    const userMsg: ChatMessage = {
-      role: 'user',
-      text: textToSend,
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, userMsg]);
+    if (!opts.regenerate) {
+      const userMsg: ChatMessage = {
+        role: 'user',
+        text: textToSend,
+        created_at: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, userMsg]);
+    }
     setBusy(true);
     isNearBottomRef.current = true;
 
     const assistantMsg: ChatMessage = {
       role: 'assistant',
       text: '',
+      status: 'Thinking…',
       isStreaming: true,
       created_at: new Date().toISOString(),
     };
@@ -1034,10 +1178,11 @@ export function VertexAssistant({
     try {
       const payload: any = {
         text: textToSend,
-        language,
+        language: effectiveLanguage,
         session_id: activeChatId,
         conversation_id: activeChatId,
         stream: true,
+        regenerate: Boolean(opts.regenerate),
       };
 
       if (activeAttachment) {
@@ -1072,6 +1217,15 @@ export function VertexAssistant({
       const decoder = new TextDecoder('utf-8');
       accumulatedText = '';
       let artifacts: DownloadCardProps[] = [];
+      let sources: SourceRef[] | undefined;
+      const warnings: string[] = [];
+      const patchLast = (patch: Partial<ChatMessage>) =>
+        setMessages((prev) => {
+          const copy = [...prev];
+          const last = copy[copy.length - 1];
+          if (last && last.role === 'assistant') copy[copy.length - 1] = { ...last, ...patch };
+          return copy;
+        });
 
       if (reader) {
         let buffer = '';
@@ -1111,6 +1265,29 @@ export function VertexAssistant({
                 break;
               }
 
+              if (parsed.session && parsed.session_id) {
+                setActiveChatId(parsed.session_id);
+                continue;
+              }
+              if (parsed.status) {
+                patchLast({ status: parsed.status });
+                continue;
+              }
+              if (parsed.warning) {
+                warnings.push(parsed.warning);
+                patchLast({ warnings: [...warnings] });
+                continue;
+              }
+              if (typeof parsed.replace === 'string') {
+                accumulatedText = parsed.replace;
+                patchLast({ text: accumulatedText });
+                continue;
+              }
+              if (Array.isArray(parsed.sources) && !parsed.done) {
+                sources = parsed.sources;
+                patchLast({ sources });
+                continue;
+              }
               const deltaText = parsed.delta || parsed.token || '';
               if (deltaText) {
                 accumulatedText += deltaText;
@@ -1125,9 +1302,10 @@ export function VertexAssistant({
               } else if (parsed.artifact) {
                 artifacts.push(parsed.artifact);
               } else if (parsed.done) {
-                if (parsed.reply && !accumulatedText) {
+                if (parsed.reply) {
                   accumulatedText = parsed.reply;
                 }
+                if (Array.isArray(parsed.sources)) sources = parsed.sources;
                 const newId = parsed.session_id || parsed.conversation_id;
                 if (newId) {
                   setActiveChatId(newId);
@@ -1162,7 +1340,10 @@ export function VertexAssistant({
         const last = copy[copy.length - 1];
         if (last && last.role === 'assistant') {
           last.isStreaming = false;
+          last.status = undefined;
           last.text = accumulatedText;
+          last.sources = sources && sources.length ? sources : undefined;
+          last.warnings = warnings.length ? warnings : undefined;
           if (artifacts.length > 0) {
             last.artifacts = artifacts;
             last.downloadCard = artifacts[0];
@@ -1172,6 +1353,7 @@ export function VertexAssistant({
       });
 
       void loadConversations();
+      void loadSessionDocs(activeChatId);
     } catch (err: any) {
       if (err.name === 'AbortError') return;
       const msg = await getDiagnosticError(err);
@@ -1532,6 +1714,23 @@ export function VertexAssistant({
 
               <div className="assistant-header-spacer" />
 
+              <div className="assistant-model-health" aria-label="Local model status">
+                {HEALTH_LABELS.map(([key, label]) => {
+                  const c = modelHealth?.[key];
+                  const state = !modelHealth ? 'unknown' : c?.available ? 'up' : 'down';
+                  return (
+                    <span
+                      key={key}
+                      className={`model-dot ${state}`}
+                      title={`${label}: ${!modelHealth ? 'backend not reachable' : c?.available ? 'available' : 'unavailable'}${c?.detail ? ` — ${c.detail}` : ''}`}
+                    >
+                      <i />
+                      {label}
+                    </span>
+                  );
+                })}
+              </div>
+
               {isNarrow && (
                 <button
                   className="icon-button"
@@ -1653,10 +1852,10 @@ export function VertexAssistant({
                   e.preventDefault();
                   e.stopPropagation();
                   setIsDragOver(false);
-                  const file = e.dataTransfer.files?.[0];
-                  if (file) {
-                    void handleFileSelected(file);
-                  }
+                  const dropped = Array.from(e.dataTransfer.files || []);
+                  void (async () => {
+                    for (const f of dropped) await handleFileSelected(f);
+                  })();
                 }}
               >
                 {isDragOver && (
@@ -1772,6 +1971,29 @@ export function VertexAssistant({
                             onConvertAnother={handleFocusConversion}
                           />
                           {message.isStreaming && <span className="streaming-cursor" />}
+                          {message.isStreaming && message.status && (
+                            <small className="chat-status-line">{message.status}</small>
+                          )}
+                          {message.warnings?.map((w, wi) => (
+                            <small key={`w-${wi}`} className="chat-warning-line">
+                              <AlertCircle size={11} /> {w}
+                            </small>
+                          ))}
+                          {message.sources && message.sources.length > 0 && (
+                            <div className="chat-sources" aria-label="Sources">
+                              <b>Sources</b>
+                              {message.sources.map((src) => (
+                                <span
+                                  key={`${src.attachment_id}-${src.n}`}
+                                  className={`chat-source ${src.cited ? 'cited' : ''}`}
+                                  title={src.snippet || ''}
+                                >
+                                  [{src.n}] {src.filename}
+                                  {src.section ? ` · ${src.section}` : src.page ? ` · p.${src.page}` : ''}
+                                </span>
+                              ))}
+                            </div>
+                          )}
 
                           {/* Render artifacts (download cards) */}
                           {message.artifacts &&
@@ -1975,12 +2197,35 @@ export function VertexAssistant({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".pdf,.docx,.txt,.md,.pptx,.xlsx,.png,.jpg,.jpeg,.webp"
+                accept=".pdf,.docx,.txt,.md,.csv,.pptx,.xlsx,.xlsm,.png,.jpg,.jpeg,.webp"
+                multiple
                 hidden
                 onChange={handleFileUpload}
               />
 
-              {activeAttachment && (
+              {sessionDocs.map((doc) => (
+                <span
+                  key={doc.id}
+                  className={`assistant-attachment-chip doc-status-${doc.status || 'ready'} ${activeAttachment?.id === doc.id ? 'selected' : ''}`}
+                  title={`${doc.filename} — ${doc.status || 'ready'}${doc.page_count ? `, ${doc.page_count} pages` : ''}${doc.chunk_count ? `, ${doc.chunk_count} chunks` : ''}${doc.error ? ` — ${doc.error}` : ''}`}
+                >
+                  <button className="doc-select" onClick={() => setActiveAttachment(doc)} title="Use this file for conversion">
+                    <FileText size={13} />
+                    <span>{doc.filename}</span>
+                  </button>
+                  <small className="doc-status-badge">{doc.status === 'ready' ? 'indexed' : doc.status || 'ready'}</small>
+                  {(doc.status === 'failed' || doc.status === 'empty') && (
+                    <button aria-label={`Re-index ${doc.filename}`} title="Re-extract and re-index" onClick={() => void reindexDoc(doc)}>
+                      <RefreshCw size={11} />
+                    </button>
+                  )}
+                  <button aria-label={`Remove ${doc.filename} from this chat`} title="Remove from this chat" onClick={() => void detachDoc(doc)}>
+                    <X size={12} />
+                  </button>
+                </span>
+              ))}
+
+              {activeAttachment && !sessionDocs.some((d) => d.id === activeAttachment.id) && (
                 <span className="assistant-attachment-chip" title={activeAttachment.filename}>
                   <FileText size={13} />
                   <span className="attachment-badge">
@@ -2102,8 +2347,8 @@ export function VertexAssistant({
 
               {/* Custom Language Popover replacing native select */}
               <LanguagePopover
-                currentLanguage={language}
-                languages={languages}
+                currentLanguage={effectiveLanguage}
+                languages={chatLanguages}
                 onSelectLanguage={onLanguageChange}
                 isOpen={isLanguagePopoverOpen}
                 onToggle={() => setIsLanguagePopoverOpen((prev) => !prev)}

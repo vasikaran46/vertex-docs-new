@@ -441,6 +441,193 @@ class ChatbotConversionMatrixTests(ApiTestCase):
                 attach_from_workspace_document(payload, db=db, u=other_user)
             self.assertEqual(cm.exception.status_code, 404)
 
+    # 16. WebP -> DOCX & image cross-conversions
+    def test_image_cross_and_webp_to_docx(self):
+        for fmt, ext in [("PNG", "png"), ("JPEG", "jpg"), ("WEBP", "webp")]:
+            img = Image.new("RGBA" if fmt in {"PNG", "WEBP"} else "RGB", (60, 60), (200, 40, 120, 255) if fmt in {"PNG", "WEBP"} else (200, 40, 120))
+            buf = io.BytesIO()
+            img.save(buf, format=fmt)
+            data = buf.getvalue()
+
+            # Image -> PDF
+            pdf_out, media, out_name = run_chatbot_conversion(data, f"pic.{ext}", "pdf")
+            self.assertEqual(media, "application/pdf")
+            self.assertTrue(pdf_out.startswith(b"%PDF"))
+            self.assertEqual(out_name, "pic.pdf")
+
+            # Image -> DOCX (including WebP)
+            docx_out, media, out_name = run_chatbot_conversion(data, f"pic.{ext}", "docx")
+            self.assertEqual(media, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            doc = WordDocument(io.BytesIO(docx_out))
+            self.assertTrue(any("pic." in p.text for p in doc.paragraphs))
+
+            # Image -> other image formats
+            for target_fmt, expected_mime in [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp")]:
+                if target_fmt == ext:
+                    continue
+                img_out, media, out_name = run_chatbot_conversion(data, f"pic.{ext}", target_fmt)
+                self.assertEqual(media, expected_mime)
+                self.assertTrue(out_name.endswith(f".{target_fmt}"))
+                opened = Image.open(io.BytesIO(img_out))
+                self.assertEqual(opened.size, (60, 60))
+
+    # 17. Image fastpath intents
+    def test_image_fastpath_intents(self):
+        self.assertEqual(detect_fastpath_intent("convert this pdf to png"), ("convert", "png"))
+        self.assertEqual(detect_fastpath_intent("convert this image to jpg"), ("convert", "jpg"))
+        self.assertEqual(detect_fastpath_intent("convert to webp"), ("convert", "webp"))
+
+    # 18. Scanned PDF -> DOCX / TXT uses OCR
+    def test_scanned_pdf_uses_ocr(self):
+        from unittest.mock import patch
+
+        # PDF page containing only a raster image (no selectable text)
+        img = Image.new("RGB", (200, 80), "white")
+        ibuf = io.BytesIO()
+        img.save(ibuf, format="PDF")
+        scanned_pdf_bytes = ibuf.getvalue()
+
+        with patch("app.chatbot.convert.pdf_text_with_ocr", return_value="Scanned OCR Invoice Total $420") as mock_ocr:
+            docx_out, media, _ = run_chatbot_conversion(scanned_pdf_bytes, "scan.pdf", "docx")
+            mock_ocr.assert_called_once()
+            self.assertEqual(media, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            doc = WordDocument(io.BytesIO(docx_out))
+            self.assertTrue(any("Scanned OCR Invoice Total" in p.text for p in doc.paragraphs))
+
+            txt_out, media, _ = run_chatbot_conversion(scanned_pdf_bytes, "scan.pdf", "txt")
+            self.assertEqual(media, "text/plain; charset=utf-8")
+            self.assertIn("Scanned OCR Invoice Total", txt_out.decode("utf-8"))
+
+    # 19. POST /api/chat/convert works with active ChatSession ID & private downloads
+    def test_convert_endpoint_with_session_and_privacy(self):
+        _, token = self.create_account("ConvEndpointUser")
+        _, other_token = self.create_account("OtherEndpointUser")
+        headers = {"Authorization": f"Bearer {token}"}
+        other_headers = {"Authorization": f"Bearer {other_token}"}
+
+        sess_res = self.client.post("/api/chat/sessions", headers=headers, json={"title": "My Conversion Session"})
+        self.assertEqual(sess_res.status_code, 200)
+        sess_id = sess_res.json()["id"]
+
+        # Attach TXT file and convert to PDF while activeChatId is a ChatSession ID
+        att_res = self.client.post(
+            "/api/chat/attachments",
+            headers=headers,
+            files={"file": ("hello.txt", b"Hello endpoint conversion!", "text/plain")},
+        )
+        self.assertEqual(att_res.status_code, 200)
+        att_id = att_res.json()["id"]
+
+        conv_res = self.client.post(
+            "/api/chat/convert",
+            headers=headers,
+            data={"attachment_id": att_id, "target_format": "pdf", "conversation_id": str(sess_id)},
+        )
+        self.assertEqual(conv_res.status_code, 200, conv_res.text)
+        body = conv_res.json()
+        self.assertEqual(body["status"], "success")
+        self.assertEqual(body["session_id"], sess_id)
+        self.assertTrue(body["filename"].endswith(".pdf"))
+
+        dl_url = body["download_url"]
+        # Unauthenticated download rejected
+        self.assertEqual(self.client.get(dl_url).status_code, 401)
+        # Another user's token rejected
+        self.assertEqual(self.client.get(dl_url, headers=other_headers).status_code, 404)
+        # Owner download succeeds with valid PDF bytes
+        owner_dl = self.client.get(dl_url, headers=headers)
+        self.assertEqual(owner_dl.status_code, 200)
+        self.assertEqual(owner_dl.headers.get("content-type"), "application/pdf")
+        self.assertTrue(owner_dl.content.startswith(b"%PDF"))
+
+        # Saved in ChatSession messages
+        detail = self.client.get(f"/api/chat/sessions/{sess_id}", headers=headers)
+        self.assertEqual(detail.status_code, 200)
+        msgs = detail.json()["messages"]
+        self.assertTrue(any("[DOWNLOAD_CARD:" in m["content"] for m in msgs))
+
+    # 20. Multilingual Unicode PDF & DOCX rendering (no missing-glyph boxes)
+    def test_multilingual_pdf_and_docx_rendering(self):
+        from docx.oxml.ns import qn
+
+        samples = {
+            "en": "Hello World! Accents: café, naïve.",
+            "ta": "வணக்கம்! இது தமிழ் ஆவண சோதனை.",
+            "hi": "नमस्ते! यह हिंदी दस्तावेज़ परीक्षण है।",
+            "ja": "こんにちは！これは日本語のテスト文書です。",
+            "de": "Grüß Gott! Übermäßig große Straße.",
+            "tanglish": "Vanakkam! Idhu oru test document.",
+            "mixed": "English: Hello | Tamil: வணக்கம் | Hindi: नमस्ते | Japanese: こんにちは | German: Straße",
+        }
+
+        for lang, text in samples.items():
+            # TXT -> PDF
+            pdf_out, media, _ = run_chatbot_conversion(text.encode("utf-8"), f"{lang}.txt", "pdf")
+            self.assertEqual(media, "application/pdf")
+            doc = pymupdf.open(stream=pdf_out, filetype="pdf")
+            self.assertGreaterEqual(doc.page_count, 1)
+            extracted = doc[0].get_text("text")
+            self.assertNotIn("\x00", extracted)
+            self.assertGreater(len(doc[0].get_fonts(full=True)), 0)
+            doc.close()
+
+            # TXT -> DOCX (East Asian + Complex Script fonts set)
+            docx_out, dmedia, _ = run_chatbot_conversion(text.encode("utf-8"), f"{lang}.txt", "docx")
+            self.assertEqual(dmedia, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            wd = WordDocument(io.BytesIO(docx_out))
+            rfonts = wd.styles["Normal"].element.rPr.find(qn("w:rFonts"))
+            self.assertIsNotNone(rfonts)
+            self.assertEqual(rfonts.get(qn("w:eastAsia")), "Noto Sans JP")
+            self.assertTrue(rfonts.get(qn("w:cs")).startswith("Noto Sans"))
+
+            # PDF -> DOCX roundtrip (including Tamil reordered glyph XML safety)
+            p2d_out, _, _ = run_chatbot_conversion(pdf_out, f"{lang}.pdf", "docx")
+            p2d_doc = WordDocument(io.BytesIO(p2d_out))
+            self.assertGreater(len(p2d_doc.paragraphs), 0)
+
+    # 21. Unsupported PDF glyph is rejected instead of emitting boxes
+    def test_unsupported_pdf_character_rejected(self):
+        with self.assertRaises(HTTPException) as cm:
+            run_chatbot_conversion("Emoji test 🚀".encode("utf-8"), "emoji.txt", "pdf")
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertIn("cannot be rendered", cm.exception.detail.lower())
+
+    # 22. Language detection & translate-before-convert in /api/chat/message
+    def test_translate_before_convert_in_chat(self):
+        from unittest.mock import AsyncMock, patch
+        from app.chatbot.convert import detect_conversion_language
+
+        self.assertEqual(detect_conversion_language("convert this to Tamil PDF"), "ta")
+        self.assertEqual(detect_conversion_language("translate and convert to Hindi docx"), "hi")
+        self.assertIsNone(detect_conversion_language("convert this file to pdf"))
+
+        _, token = self.create_account("TranslateConvertUser")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        att_res = self.client.post(
+            "/api/chat/attachments",
+            headers={"Authorization": f"Bearer {token}"},
+            files={"file": ("english.txt", b"Hello friend, welcome to Vertex Docs.", "text/plain")},
+        )
+        att_id = att_res.json()["id"]
+
+        mock_translate = AsyncMock(return_value={"translation": "வணக்கம் நண்பரே, வெர்டெக்ஸ் டாக்ஸுக்கு வரவேற்கிறோம்.", "provider": "mock"})
+        with patch("app.routers.ai.translate_text", mock_translate):
+            res = self.client.post(
+                "/api/chat/message",
+                headers=headers,
+                json={"text": "convert this document to Tamil PDF", "attachment_ids": [att_id], "stream": False},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            mock_translate.assert_awaited_once()
+            artifacts = res.json()["artifacts"]
+            self.assertEqual(len(artifacts), 1)
+            dl = self.client.get(artifacts[0]["url"], headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(dl.status_code, 200)
+            doc = pymupdf.open(stream=dl.content, filetype="pdf")
+            font_names = [f[3] for f in doc[0].get_fonts(full=True)]
+            doc.close()
+            self.assertTrue(any("Tamil" in fn for fn in font_names), font_names)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -158,7 +158,8 @@ export function VertexAssistant({
   const [showDocPicker, setShowDocPicker] = useState(false);
   const [workspaceDocs, setWorkspaceDocs] = useState<Array<{
     id: number;
-    original_name: string;
+    name?: string;
+    original_name?: string;
     size: number;
     content_type?: string;
     created_at?: string;
@@ -841,6 +842,7 @@ export function VertexAssistant({
         },
         body: JSON.stringify({
           document_id: docId,
+          session_id: activeChatId,
           conversation_id: activeChatId,
         }),
       });
@@ -872,6 +874,46 @@ export function VertexAssistant({
     }
   };
 
+  const handleDownloadArtifact = async (card: DownloadCardProps) => {
+    const rawUrl = card.url || card.download_url || '';
+    if (!rawUrl) {
+      setErrorMsg('Download URL is missing for this converted file.');
+      return;
+    }
+    if (!token) {
+      setErrorMsg('Please sign in to download converted documents.');
+      return;
+    }
+
+    const fullUrl = /^https?:\/\//i.test(rawUrl)
+      ? rawUrl
+      : `${api}${rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`}`;
+
+    try {
+      const res = await fetch(fullUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await parseErrorMessage(res);
+        setErrorMsg(err);
+        return;
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = card.filename || 'converted-file';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      setNotice(`Downloaded ${card.filename}`);
+    } catch (err) {
+      const msg = await getDiagnosticError(err);
+      setErrorMsg(msg);
+    }
+  };
+
   const handleConvertAttachment = async (targetFmt?: string) => {
     const fmt = targetFmt || conversionFormat;
     if (!token) {
@@ -896,6 +938,7 @@ export function VertexAssistant({
     form.append('attachment_id', activeAttachment.id);
     form.append('target_format', fmt);
     if (activeChatId) {
+      form.append('session_id', String(activeChatId));
       form.append('conversation_id', String(activeChatId));
     }
 
@@ -914,7 +957,19 @@ export function VertexAssistant({
 
       const data = await res.json();
       const artifact = data.artifact;
+      if (!artifact || (!artifact.url && !artifact.download_url)) {
+        setErrorMsg('Conversion completed without a downloadable file. Please try again.');
+        return;
+      }
       const approximate = Boolean(data.approximate);
+
+      const newSessionId = data.session_id || data.conversation_id;
+      if (newSessionId && newSessionId !== activeChatId) {
+        setActiveChatId(newSessionId);
+        try {
+          localStorage.setItem(storageKey, String(newSessionId));
+        } catch {}
+      }
 
       const noteText = approximate ? '\n*Note: Layout is approximate - review the result.*' : '';
       const newMsg: ChatMessage = {
@@ -927,6 +982,7 @@ export function VertexAssistant({
 
       setMessages((prev) => [...prev, newMsg]);
       setNotice(`Converted ${artifact.filename}`);
+      void loadConversations();
     } catch (err) {
       const msg = await getDiagnosticError(err);
       setErrorMsg(msg);
@@ -1127,6 +1183,9 @@ export function VertexAssistant({
               } else if (parsed.done) {
                 if (parsed.reply && !accumulatedText) {
                   accumulatedText = parsed.reply;
+                }
+                if (Array.isArray(parsed.artifacts) && parsed.artifacts.length > 0 && artifacts.length === 0) {
+                  artifacts.push(...parsed.artifacts);
                 }
                 const newId = parsed.session_id || parsed.conversation_id;
                 if (newId) {
@@ -1770,6 +1829,7 @@ export function VertexAssistant({
                           <MarkdownMessage
                             content={message.text}
                             onConvertAnother={handleFocusConversion}
+                            onDownload={handleDownloadArtifact}
                           />
                           {message.isStreaming && <span className="streaming-cursor" />}
 
@@ -1780,12 +1840,14 @@ export function VertexAssistant({
                                 key={`art-${cIdx}`}
                                 card={card}
                                 onConvertAnother={handleFocusConversion}
+                                onDownload={handleDownloadArtifact}
                               />
                             ))}
                           {!message.artifacts && message.downloadCard && (
                             <DownloadCard
                               card={message.downloadCard}
                               onConvertAnother={handleFocusConversion}
+                              onDownload={handleDownloadArtifact}
                             />
                           )}
                         </div>
@@ -2058,29 +2120,38 @@ export function VertexAssistant({
                 <div className="chat-doc-picker-list">
                   {docPickerLoading ? (
                     <div className="chat-doc-picker-empty">Loading your documents…</div>
-                  ) : workspaceDocs.filter((d) => !docSearch || d.original_name.toLowerCase().includes(docSearch.toLowerCase())).length === 0 ? (
+                  ) : workspaceDocs.filter((d) => {
+                      const docName = (d.name || d.original_name || '').toLowerCase();
+                      return !docSearch || docName.includes(docSearch.toLowerCase());
+                    }).length === 0 ? (
                     <div className="chat-doc-picker-empty">
                       {docSearch ? 'No matching documents found.' : 'No documents in your workspace yet.'}
                     </div>
                   ) : (
                     workspaceDocs
-                      .filter((d) => !docSearch || d.original_name.toLowerCase().includes(docSearch.toLowerCase()))
-                      .map((doc) => (
-                        <button
-                          key={doc.id}
-                          className="chat-doc-picker-item"
-                          onClick={() => void handleAttachWorkspaceDoc(doc.id)}
-                          title={`Select ${doc.original_name}`}
-                        >
-                          <FileText size={15} style={{ color: 'var(--primary, #ec4899)', flexShrink: 0 }} />
-                          <div className="chat-doc-picker-item-info">
-                            <span className="chat-doc-picker-item-name">{doc.original_name}</span>
-                            <span className="chat-doc-picker-item-meta">
-                              {(doc.size / 1024).toFixed(0)} KB {doc.created_at ? `· ${new Date(doc.created_at).toLocaleDateString()}` : ''}
-                            </span>
-                          </div>
-                        </button>
-                      ))
+                      .filter((d) => {
+                        const docName = (d.name || d.original_name || '').toLowerCase();
+                        return !docSearch || docName.includes(docSearch.toLowerCase());
+                      })
+                      .map((doc) => {
+                        const docName = doc.name || doc.original_name || `Document #${doc.id}`;
+                        return (
+                          <button
+                            key={doc.id}
+                            className="chat-doc-picker-item"
+                            onClick={() => void handleAttachWorkspaceDoc(doc.id)}
+                            title={`Select ${docName}`}
+                          >
+                            <FileText size={15} style={{ color: 'var(--primary, #ec4899)', flexShrink: 0 }} />
+                            <div className="chat-doc-picker-item-info">
+                              <span className="chat-doc-picker-item-name">{docName}</span>
+                              <span className="chat-doc-picker-item-meta">
+                                {(doc.size / 1024).toFixed(0)} KB {doc.created_at ? `· ${new Date(doc.created_at).toLocaleDateString()}` : ''}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })
                   )}
                 </div>
               </div>

@@ -16,10 +16,13 @@ export interface DownloadCardProps {
 export function DownloadCard({
   card,
   onConvertAnother,
+  onDownload,
 }: {
   card: DownloadCardProps;
   onConvertAnother?: () => void;
+  onDownload?: (card: DownloadCardProps) => void | Promise<void>;
 }) {
+  const [downloading, setDownloading] = useState(false);
   const formatSize = (bytes: number) => {
     if (!bytes) return 'Unknown size';
     if (bytes < 1024) return `${bytes} B`;
@@ -28,6 +31,16 @@ export function DownloadCard({
   };
 
   const targetUrl = card.url || card.download_url || '#';
+
+  const handleClick = async () => {
+    if (!onDownload || downloading) return;
+    setDownloading(true);
+    try {
+      await onDownload(card);
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   return (
     <div className="chat-download-card">
@@ -44,9 +57,20 @@ export function DownloadCard({
         </div>
       </div>
       <div className="chat-download-card-actions">
-        <a href={targetUrl} download={card.filename} className="chat-download-btn">
-          <Download size={15} /> Download
-        </a>
+        {onDownload ? (
+          <button
+            type="button"
+            className="chat-download-btn"
+            onClick={() => void handleClick()}
+            disabled={downloading}
+          >
+            <Download size={15} /> {downloading ? 'Downloading…' : 'Download'}
+          </button>
+        ) : (
+          <a href={targetUrl} download={card.filename} className="chat-download-btn">
+            <Download size={15} /> Download
+          </a>
+        )}
         {onConvertAnother && (
           <button className="chat-convert-another-btn" onClick={onConvertAnother} title="Choose another format to convert">
             <RefreshCw size={13} /> Convert another format
@@ -82,9 +106,11 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
 export function MarkdownMessage({
   content,
   onConvertAnother,
+  onDownload,
 }: {
   content: string;
   onConvertAnother?: () => void;
+  onDownload?: (card: DownloadCardProps) => void | Promise<void>;
 }) {
   // Check for download card tag: [DOWNLOAD_CARD:{...}]
   const downloadCardMatch = content.match(/\[DOWNLOAD_CARD:(\{.*?\})\]/);
@@ -264,7 +290,13 @@ export function MarkdownMessage({
   return (
     <div className="chat-markdown">
       {blocks}
-      {cardData && <DownloadCard card={cardData} onConvertAnother={onConvertAnother} />}
+      {cardData && (
+        <DownloadCard
+          card={cardData}
+          onConvertAnother={onConvertAnother}
+          onDownload={onDownload}
+        />
+      )}
     </div>
   );
 }

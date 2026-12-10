@@ -12,7 +12,7 @@ import docx.shared
 from docx import Document as WordDocument
 from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pptx import Presentation as PowerPointPresentation
 from pptx.util import Inches as PowerPointInches, Pt as PowerPointPt
 import pymupdf
@@ -36,7 +36,14 @@ from ..conversion_service import (
     _reportlab_font,
 )
 from ..models import Document
+from ..ocr import pdf_text_with_ocr
 from ..storage_service import upload_document
+from .pdf_writer import (
+    apply_docx_unicode_fonts,
+    render_blocks_to_pdf,
+    render_plain_text_to_pdf,
+    xml_safe_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +82,10 @@ MEDIA_TYPES = {
     "txt": "text/plain; charset=utf-8",
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "png": "application/zip",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
     "zip": "application/zip",
 }
 
@@ -85,7 +95,10 @@ FORMAT_LABELS = {
     "txt": "Plain Text (TXT)",
     "pptx": "PowerPoint Presentation (PPTX)",
     "xlsx": "Excel Spreadsheet (XLSX)",
-    "png": "Images (PNG ZIP)",
+    "png": "PNG Image",
+    "jpg": "JPG Image",
+    "webp": "WebP Image",
+    "zip": "Images (PNG ZIP)",
 }
 
 APPROXIMATE_FORMATS = {"pptx", "xlsx"}
@@ -101,78 +114,44 @@ def docx_to_pdf(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     except Exception as e:
         raise HTTPException(400, f"Invalid DOCX file: {e}") from e
 
-    output = io.BytesIO()
-    pdf = SimpleDocTemplate(
-        output,
-        pagesize=A4,
-        rightMargin=18 * mm,
-        leftMargin=18 * mm,
-        topMargin=18 * mm,
-        bottomMargin=18 * mm,
-    )
-    styles = getSampleStyleSheet()
-
-    # Select best font for Unicode if needed
-    full_text = " ".join(p.text for p in doc.paragraphs)
-    script = _dominant_script(full_text)
-    font_name = _reportlab_font(script) or ("SegoeUI" if "SegoeUI" in pdfmetrics.getRegisteredFontNames() else "Helvetica")
-
-    body_style = ParagraphStyle("DocxBody", parent=styles["Normal"], fontName=font_name)
-    h1_style = ParagraphStyle("DocxH1", parent=styles["Heading1"], fontName=font_name)
-    h2_style = ParagraphStyle("DocxH2", parent=styles["Heading2"], fontName=font_name)
-    h3_style = ParagraphStyle("DocxH3", parent=styles["Heading3"], fontName=font_name)
-    title_style = ParagraphStyle("DocxTitle", parent=styles["Title"], fontName=font_name)
-
-    story = []
-
+    blocks: list[dict[str, Any]] = []
     for p in doc.paragraphs:
-        text = p.text.strip()
-        if not text:
-            story.append(Spacer(1, 4 * mm))
+        raw_text = p.text
+        if not raw_text.strip():
+            blocks.append({"type": "spacer", "mm": 3.5})
             continue
 
-        style = body_style
-        if p.style and p.style.name:
-            style_name = p.style.name.lower()
-            if "heading 1" in style_name:
-                style = h1_style
-            elif "heading 2" in style_name:
-                style = h2_style
-            elif "heading 3" in style_name:
-                style = h3_style
-            elif "title" in style_name:
-                style = title_style
-
-        story.append(Paragraph(escape(text), style))
-        story.append(Spacer(1, 2 * mm))
+        style_name = (p.style.name if p.style and p.style.name else "").lower()
+        if "title" in style_name:
+            blocks.append({"type": "heading", "level": 0, "text": raw_text.strip()})
+        elif "heading 1" in style_name:
+            blocks.append({"type": "heading", "level": 1, "text": raw_text.strip()})
+        elif "heading 2" in style_name:
+            blocks.append({"type": "heading", "level": 2, "text": raw_text.strip()})
+        elif "heading 3" in style_name:
+            blocks.append({"type": "heading", "level": 3, "text": raw_text.strip()})
+        else:
+            blocks.append({"type": "paragraph", "text": raw_text})
 
     for table in doc.tables:
-        table_data = []
-        for row in table.rows:
-            row_cells = [Paragraph(escape(cell.text.strip()), body_style) for cell in row.cells]
-            table_data.append(row_cells)
-        if table_data:
-            t = Table(table_data)
-            t.setStyle(
-                TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.whitesmoke),
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ])
-            )
-            story.append(t)
-            story.append(Spacer(1, 4 * mm))
+        table_rows = [
+            [cell.text.strip() for cell in row.cells]
+            for row in table.rows
+        ]
+        if table_rows:
+            blocks.append({"type": "table", "rows": table_rows})
 
-    if not story:
-        story.append(Paragraph("Empty document", body_style))
+    if not blocks:
+        blocks.append({"type": "paragraph", "text": "Empty document"})
 
     try:
-        pdf.build(story)
+        out_bytes = render_blocks_to_pdf(blocks)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"PDF generation failed: {e}") from e
 
-    return output.getvalue(), MEDIA_TYPES["pdf"], False
+    return out_bytes, MEDIA_TYPES["pdf"], False
 
 
 def docx_to_txt(data: bytes, filename: str) -> tuple[bytes, str, bool]:
@@ -279,48 +258,79 @@ def docx_to_xlsx(data: bytes, filename: str) -> tuple[bytes, str, bool]:
 
 def pdf_to_images(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     out_bytes = _pdf_to_images(data, "png")
-    return out_bytes, MEDIA_TYPES["png"], False
+    return out_bytes, MEDIA_TYPES["zip"], False
 
 
-def pdf_to_docx(data: bytes, filename: str) -> tuple[bytes, str, bool]:
+def pdf_to_jpg_images(data: bytes, filename: str) -> tuple[bytes, str, bool]:
+    out_bytes = _pdf_to_images(data, "jpg")
+    return out_bytes, MEDIA_TYPES["zip"], False
+
+
+def _is_garbled_pdf_text(text: str) -> bool:
+    if not text or not text.strip():
+        return True
+    if "\x00" in text or "\ufffd" in text:
+        return True
+    printable = [c for c in text if not c.isspace()]
+    if not printable:
+        return True
+    alpha_num = sum(1 for c in printable if c.isalnum())
+    return len(printable) >= 8 and (alpha_num / len(printable)) < 0.2
+
+
+def _extract_pdf_pages_with_ocr(data: bytes, language_code: str | None = None) -> list[str]:
+    """Extract text from each PDF page, falling back to OCR when selectable text is missing or garbled."""
     doc = _open_pdf(data)
-    word = WordDocument()
     try:
-        has_text = False
-        for index, page in enumerate(doc, start=1):
-            if index > 1:
-                word.add_page_break()
-            text = page.get_text("text").strip()
-            word.add_heading(f"Page {index}", level=2)
-            if text:
-                has_text = True
-                for paragraph in text.split("\n\n"):
-                    if paragraph.strip():
-                        word.add_paragraph(paragraph.strip())
-            else:
-                word.add_paragraph("[No selectable text on this page - scanned or image content]")
+        raw_pages = [page.get_text("text").strip() for page in doc]
     finally:
         doc.close()
 
+    cleaned_pages = ["" if _is_garbled_pdf_text(p) else p for p in raw_pages]
+    if all(cleaned_pages):
+        return cleaned_pages
+
+    ocr_text = pdf_text_with_ocr(data, language_code=language_code).strip()
+    if ocr_text:
+        ocr_chunks = [chunk.strip() for chunk in ocr_text.split("\n\n") if chunk.strip()]
+        if len(ocr_chunks) == len(cleaned_pages):
+            return [orig or ocr_chunks[idx] for idx, orig in enumerate(cleaned_pages)]
+        if not any(cleaned_pages):
+            return [ocr_text]
+    return cleaned_pages
+
+
+def pdf_to_docx(data: bytes, filename: str, language_code: str | None = None) -> tuple[bytes, str, bool]:
+    pages = _extract_pdf_pages_with_ocr(data, language_code=language_code)
+    word = WordDocument()
+    for index, text in enumerate(pages, start=1):
+        if index > 1:
+            word.add_page_break()
+        word.add_heading(f"Page {index}", level=2)
+        if text:
+            for paragraph in text.split("\n\n"):
+                clean_para = xml_safe_text(paragraph.strip())
+                if clean_para:
+                    word.add_paragraph(clean_para)
+        else:
+            word.add_paragraph("[No selectable text on this page - scanned or image content]")
+
+    apply_docx_unicode_fonts(word, "\n".join(pages))
     out = io.BytesIO()
     word.save(out)
     return out.getvalue(), MEDIA_TYPES["docx"], False
 
 
-def pdf_to_txt(data: bytes, filename: str) -> tuple[bytes, str, bool]:
-    doc = _open_pdf(data)
+def pdf_to_txt(data: bytes, filename: str, language_code: str | None = None) -> tuple[bytes, str, bool]:
+    pages = _extract_pdf_pages_with_ocr(data, language_code=language_code)
     lines = []
-    try:
-        for index, page in enumerate(doc, start=1):
-            lines.append(f"--- Page {index} ---")
-            text = page.get_text("text").strip()
-            if text:
-                lines.append(text)
-            else:
-                lines.append("[No selectable text - scanned page]")
-            lines.append("")
-    finally:
-        doc.close()
+    for index, text in enumerate(pages, start=1):
+        lines.append(f"--- Page {index} ---")
+        if text:
+            lines.append(text)
+        else:
+            lines.append("[No selectable text - scanned page]")
+        lines.append("")
 
     content = "\n".join(lines).strip()
     return content.encode("utf-8"), MEDIA_TYPES["txt"], False
@@ -386,17 +396,12 @@ def pdf_to_xlsx(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     return out.getvalue(), MEDIA_TYPES["xlsx"], True
 
 
-def pdf_to_images(data: bytes, filename: str) -> tuple[bytes, str, bool]:
-    out_bytes = _pdf_to_images(data, "png")
-    return out_bytes, MEDIA_TYPES["png"], False
-
-
 def txt_to_pdf(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     text = data.decode("utf-8", errors="replace")
     if not text.strip():
         text = "Empty document"
     try:
-        out_bytes = _fallback_text_to_pdf(text)
+        out_bytes = render_plain_text_to_pdf(text)
         return out_bytes, MEDIA_TYPES["pdf"], False
     except HTTPException:
         raise
@@ -407,12 +412,18 @@ def txt_to_pdf(data: bytes, filename: str) -> tuple[bytes, str, bool]:
 def txt_to_docx(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     text = data.decode("utf-8", errors="replace")
     word = WordDocument()
-    for block in text.split("\n\n"):
-        block = block.strip()
-        if block:
-            word.add_paragraph(block)
+    for block in re.split(r"\n\s*\n", text):
+        block = block.strip("\n")
+        if block.strip():
+            p = word.add_paragraph()
+            lines = block.split("\n")
+            for idx, line in enumerate(lines):
+                if idx > 0:
+                    p.add_run().add_break()
+                p.add_run(line)
     if not text.strip():
         word.add_paragraph("Empty document")
+    apply_docx_unicode_fonts(word, text)
     out = io.BytesIO()
     word.save(out)
     return out.getvalue(), MEDIA_TYPES["docx"], False
@@ -472,11 +483,6 @@ def txt_to_xlsx(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue(), MEDIA_TYPES["xlsx"], True
-
-
-def pdf_to_images(data: bytes, filename: str) -> tuple[bytes, str, bool]:
-    out_bytes = _pdf_to_images(data, "png")
-    return out_bytes, MEDIA_TYPES["png"], False
 
 
 def pptx_to_pdf(data: bytes, filename: str) -> tuple[bytes, str, bool]:
@@ -610,30 +616,84 @@ def xlsx_to_docx(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     return out.getvalue(), MEDIA_TYPES["docx"], True
 
 
+def _open_supported_image(data: bytes) -> Image.Image:
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if (img.format or "").upper() not in {"PNG", "JPEG", "WEBP", "JPG", "BMP", "GIF", "TIFF"}:
+                raise ValueError(f"Unsupported image format: {img.format}")
+            if img.width * img.height > 20_000_000:
+                raise ValueError("Image resolution exceeds 20MP limit")
+            return ImageOps.exif_transpose(img).copy()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, f"Invalid image file: {e}") from e
+
+
 def image_to_pdf(data: bytes, filename: str) -> tuple[bytes, str, bool]:
     out_bytes = _image_to_pdf(data)
     return out_bytes, MEDIA_TYPES["pdf"], False
 
 
 def image_to_docx(data: bytes, filename: str) -> tuple[bytes, str, bool]:
+    img = _open_supported_image(data)
+    png_buf = io.BytesIO()
     try:
-        with Image.open(io.BytesIO(data)) as img:
-            format_name = img.format
-            if format_name not in {"PNG", "JPEG", "WEBP", "JPG"}:
-                raise ValueError("Unsupported image format")
+        if img.mode not in {"RGB", "RGBA", "L"}:
+            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+        img.save(png_buf, format="PNG")
     except Exception as e:
-        raise HTTPException(400, f"Invalid image file: {e}") from e
+        raise HTTPException(400, f"Could not process image: {e}") from e
 
     word = WordDocument()
     word.add_paragraph(f"Image: {Path(filename).name}")
     try:
-        word.add_picture(io.BytesIO(data), width=docx.shared.Inches(5.5))
+        png_buf.seek(0)
+        word.add_picture(png_buf, width=docx.shared.Inches(5.5))
     except Exception as e:
         raise HTTPException(500, f"Could not insert image into Word document: {e}") from e
 
     out = io.BytesIO()
     word.save(out)
     return out.getvalue(), MEDIA_TYPES["docx"], False
+
+
+def _convert_image_format(data: bytes, target_ext: str) -> tuple[bytes, str, bool]:
+    img = _open_supported_image(data)
+    tgt = "jpg" if target_ext == "jpeg" else target_ext.lower()
+    pil_format = {"png": "PNG", "jpg": "JPEG", "webp": "WEBP"}[tgt]
+
+    if tgt == "jpg":
+        if "A" in img.getbands():
+            bg = Image.new("RGB", img.size, "white")
+            bg.paste(img, mask=img.getchannel("A"))
+            img = bg
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+    elif img.mode == "P":
+        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+
+    out = io.BytesIO()
+    save_kwargs: dict[str, Any] = {"format": pil_format}
+    if tgt == "jpg":
+        save_kwargs["quality"] = 90
+        save_kwargs["optimize"] = True
+    elif tgt == "webp":
+        save_kwargs["quality"] = 90
+    img.save(out, **save_kwargs)
+    return out.getvalue(), MEDIA_TYPES[tgt], False
+
+
+def image_to_png(data: bytes, filename: str) -> tuple[bytes, str, bool]:
+    return _convert_image_format(data, "png")
+
+
+def image_to_jpg(data: bytes, filename: str) -> tuple[bytes, str, bool]:
+    return _convert_image_format(data, "jpg")
+
+
+def image_to_webp(data: bytes, filename: str) -> tuple[bytes, str, bool]:
+    return _convert_image_format(data, "webp")
 
 
 # ============================================================================
@@ -653,6 +713,8 @@ CONVERTERS: dict[tuple[str, str], Any] = {
     ("pdf", "pptx"): pdf_to_pptx,
     ("pdf", "xlsx"): pdf_to_xlsx,
     ("pdf", "png"): pdf_to_images,
+    ("pdf", "jpg"): pdf_to_jpg_images,
+    ("pdf", "jpeg"): pdf_to_jpg_images,
     ("pdf", "zip"): pdf_to_images,
 
     ("txt", "pdf"): txt_to_pdf,
@@ -685,6 +747,17 @@ CONVERTERS: dict[tuple[str, str], Any] = {
     ("jpg", "docx"): image_to_docx,
     ("jpeg", "docx"): image_to_docx,
     ("webp", "docx"): image_to_docx,
+
+    ("png", "jpg"): image_to_jpg,
+    ("png", "jpeg"): image_to_jpg,
+    ("png", "webp"): image_to_webp,
+    ("jpg", "png"): image_to_png,
+    ("jpg", "webp"): image_to_webp,
+    ("jpeg", "png"): image_to_png,
+    ("jpeg", "webp"): image_to_webp,
+    ("webp", "png"): image_to_png,
+    ("webp", "jpg"): image_to_jpg,
+    ("webp", "jpeg"): image_to_jpg,
 }
 
 SUPPORTED_CONVERSIONS = {
@@ -699,16 +772,17 @@ def get_conversion_options(source_extension: str) -> list[dict[str, Any]]:
 
     options = []
     # Candidate target formats in logical display order
-    order = ["pdf", "docx", "txt", "pptx", "xlsx", "png"]
+    order = ["pdf", "docx", "txt", "pptx", "xlsx", "png", "jpg", "webp"]
 
     for tgt in order:
-        if tgt == src:
+        if tgt == src or (src == "jpeg" and tgt == "jpg"):
             continue
         pair = (src, tgt)
         if pair in CONVERTERS:
-            label = f"Convert to {tgt.upper()}"
-            if tgt == "png":
-                label = "Convert to Images (PNG ZIP)"
+            if src == "pdf" and tgt in {"png", "jpg"}:
+                label = f"Convert to Images ({tgt.upper()} ZIP)"
+            else:
+                label = f"Convert to {tgt.upper()}"
             # Check availability
             if (src in {"pptx", "xlsx"} and tgt == "pdf") and not has_lo:
                 options.append({
@@ -756,6 +830,7 @@ def run_chatbot_conversion(
     data: bytes,
     source_filename: str,
     target_format: str,
+    source_language: str | None = None,
 ) -> ConversionResult:
     """
     Executes conversion using the central registry.
@@ -763,14 +838,18 @@ def run_chatbot_conversion(
     """
     src_ext = Path(source_filename).suffix.lstrip(".").lower()
     tgt = target_format.lower().strip()
-    if tgt == "text":
+    if tgt in {"text", "plain"}:
         tgt = "txt"
-    if tgt == "word":
+    elif tgt in {"word", "doc"}:
         tgt = "docx"
-    if tgt in {"excel", "spreadsheet", "sheets"}:
+    elif tgt in {"excel", "spreadsheet", "sheets"}:
         tgt = "xlsx"
-    if tgt in {"powerpoint", "ppt", "slides"}:
+    elif tgt in {"powerpoint", "ppt", "slides"}:
         tgt = "pptx"
+    elif tgt in {"image", "images"}:
+        tgt = "png"
+    elif tgt == "jpeg":
+        tgt = "jpg"
 
     if src_ext == tgt and tgt in MEDIA_TYPES:
         return ConversionResult(data, MEDIA_TYPES[tgt], f"{Path(source_filename).stem}.{tgt}", False)
@@ -782,7 +861,10 @@ def run_chatbot_conversion(
             f"Converting from .{src_ext} to {tgt.upper()} is not currently supported (Coming soon).",
         )
 
-    out_bytes, media_type, approximate = converter(data, source_filename)
+    if src_ext == "pdf" and tgt in {"docx", "txt"} and source_language:
+        out_bytes, media_type, approximate = converter(data, source_filename, language_code=source_language)
+    else:
+        out_bytes, media_type, approximate = converter(data, source_filename)
     base_name = Path(source_filename).stem
     if media_type == "application/zip":
         out_filename = f"{base_name}.zip"
@@ -837,12 +919,48 @@ def save_converted_document_for_user(
     return doc
 
 
+LANGUAGE_INTENT_ALIASES: dict[str, str] = {
+    "english": "en",
+    "tamil": "ta",
+    "hindi": "hi",
+    "malayalam": "ml",
+    "telugu": "te",
+    "kannada": "kn",
+    "japanese": "ja",
+    "german": "de",
+    "sanskrit": "sa",
+    "bengali": "bn",
+    "french": "fr",
+    "spanish": "es",
+    "tanglish": "tanglish",
+}
+
+
+def detect_conversion_language(message: str) -> str | None:
+    """Return target language code if the user explicitly requested translation during conversion."""
+    msg = message.lower()
+    lang_pattern = "|".join(re.escape(k) for k in LANGUAGE_INTENT_ALIASES)
+    patterns = [
+        rf"\b(?:in|to|into|as)\s+({lang_pattern})\b",
+        rf"\b({lang_pattern})\s+(?:pdf|docx|word|txt|text|pptx|xlsx)\b",
+        rf"\btranslate\b.*?\b({lang_pattern})\b",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, msg)
+        if match:
+            return LANGUAGE_INTENT_ALIASES.get(match.group(1).lower())
+    return None
+
+
 def detect_conversion_intent(message: str) -> str | None:
     msg = message.lower()
+    src_obj = r"(?:\s+(?:this|the|my))?(?:\s+(?:document|file|image|photo|pic|picture|pdf|docx?|word|txt|text|md|pptx?|xlsx?|excel|png|jpe?g|webp|it))?"
+    lang_opt = r"(?:\s+(?:english|tamil|hindi|malayalam|telugu|kannada|japanese|german|sanskrit|bengali|french|spanish|tanglish))?"
+    fmt_group = r"(pdf|docx|txt|text|doc|word|pptx|ppt|xlsx|excel|sheets|spreadsheet|powerpoint|slides|png|jpg|jpeg|webp|images?|zip)"
     patterns = [
-        r"(?:convert|change|transform|export|save)(?:\s+this)?(?:\s+document|\s+file|\s+it)?\s+(?:in\s+to|into|to|as)\s+(pdf|docx|txt|text|doc|pptx|ppt|xlsx|excel|slides)",
-        r"(?:give|make)\s+me\s+a\s+(pdf|docx|txt|pptx|xlsx|excel|word)\s+version",
-        r"\bconvert\s+(pdf|docx|txt|pptx|xlsx)\b",
+        rf"(?:convert|change|transform|export|save){src_obj}\s+(?:in\s+to|into|to|as){lang_opt}\s+{fmt_group}\b",
+        rf"(?:give|make)(?:\s+me)?\s+(?:a\s+)?{lang_opt.lstrip()}(?:\s+)?{fmt_group}\s+version",
+        rf"\bconvert\s+(?:to\s+)?{lang_opt.lstrip()}(?:\s+)?{fmt_group}\b",
     ]
     for pattern in patterns:
         match = re.search(pattern, msg)
@@ -856,5 +974,9 @@ def detect_conversion_intent(message: str) -> str | None:
                 return "xlsx"
             if target in {"powerpoint", "ppt", "slides"}:
                 return "pptx"
+            if target in {"image", "images", "zip"}:
+                return "png"
+            if target == "jpeg":
+                return "jpg"
             return target
     return None

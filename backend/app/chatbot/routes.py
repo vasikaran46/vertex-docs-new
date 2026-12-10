@@ -38,7 +38,12 @@ from .config import get_llm_config, get_fallback_models
 from .rag_chat import run_chat, sse
 from .. import language_service, local_llm
 from ..rag_service import delete_attachment_index, index_attachment
-from .convert import get_conversion_options
+from .convert import (
+    detect_conversion_language,
+    get_conversion_options,
+    run_chatbot_conversion,
+    save_converted_document_for_user,
+)
 from .tools import (
     CHATBOT_TOOL_SCHEMAS,
     execute_tool_call,
@@ -158,6 +163,7 @@ class ChatMessageIn(BaseModel):
     session_id: int | None = None
     action: str | None = None
     target_format: str | None = None
+    target_language: str | None = None
     stream: bool = True
     regenerate: bool = False
 
@@ -596,11 +602,106 @@ def get_conversion_options_endpoint(
     }
 
 
+async def _translate_text_for_conversion(raw_text: str, target_language: str) -> str:
+    """Translate text using the existing translation service before writing the converted file."""
+    from ..routers.ai import TranslationIn, translate_text
+
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise HTTPException(400, "No readable text found in the document to translate.")
+
+    max_chunk = 18000
+    chunks: list[str] = []
+    start = 0
+    while start < len(cleaned):
+        end = min(start + max_chunk, len(cleaned))
+        if end < len(cleaned):
+            cut = cleaned.rfind("\n\n", start, end)
+            if cut <= start:
+                cut = cleaned.rfind("\n", start, end)
+            if cut <= start:
+                cut = cleaned.rfind(" ", start, end)
+            if cut > start:
+                end = cut
+        part = cleaned[start:end].strip()
+        if part:
+            chunks.append(part)
+        start = end
+
+    translated_parts: list[str] = []
+    for chunk in chunks:
+        res = await translate_text(
+            TranslationIn(text=chunk, source_language="auto", target_language=target_language)
+        )
+        translated = (res.get("translation") or "").strip()
+        if not translated:
+            raise HTTPException(502, "Translation returned empty text.")
+        translated_parts.append(translated)
+    return "\n\n".join(translated_parts)
+
+
+async def _convert_attachment_with_optional_translation(
+    attachment: dict[str, Any],
+    target_format: str,
+    owner_id: int,
+    db: Session,
+    target_language: str | None = None,
+    source_language: str | None = None,
+) -> dict[str, Any]:
+    if not target_language:
+        return await run_in_threadpool(
+            tool_convert_document,
+            attachment["id"],
+            target_format,
+            owner_id,
+            db,
+            source_language,
+        )
+
+    raw_text = (attachment.get("extracted_text") or "").strip()
+    if not raw_text or "OCR not available:" in raw_text:
+        raise HTTPException(400, "No readable text could be extracted from this file to translate.")
+
+    translated = await _translate_text_for_conversion(raw_text, target_language)
+    stem = Path(attachment["filename"]).stem
+    src_name = f"{stem}_{target_language}.txt"
+
+    def _write_translated() -> dict[str, Any]:
+        res = run_chatbot_conversion(translated.encode("utf-8"), src_name, target_format)
+        out_bytes, media_type, out_filename = res
+        approximate = getattr(res, "approximate", False)
+        saved_doc = save_converted_document_for_user(out_bytes, out_filename, media_type, owner_id, db)
+        note = "Layout is approximate - review the result." if approximate else None
+        return {
+            "status": "success",
+            "file_id": saved_doc.id,
+            "filename": saved_doc.original_name,
+            "size": saved_doc.size,
+            "download_url": f"/api/documents/{saved_doc.id}/download",
+            "approximate": approximate,
+            "artifact": {
+                "type": "download",
+                "document_id": saved_doc.id,
+                "filename": saved_doc.original_name,
+                "size": saved_doc.size,
+                "content_type": saved_doc.content_type,
+                "url": f"/api/documents/{saved_doc.id}/download",
+                "approximate": approximate,
+                "note": note,
+            },
+            "message": f"Translated to {target_language} and converted {attachment['filename']} to {target_format.upper()}.",
+        }
+
+    return await run_in_threadpool(_write_translated)
+
+
 @router.post("/convert")
 async def convert_attachment_direct(
     attachment_id: str = Form(...),
     target_format: str = Form(...),
     conversation_id: int | None = Form(None),
+    session_id: int | None = Form(None),
+    target_language: str | None = Form(None),
     db: Session = Depends(get_db),
     u = Depends(current_user),
 ):
@@ -608,18 +709,34 @@ async def convert_attachment_direct(
     Dedicated endpoint for the Convert button & dropdown.
     Executes real server-side conversion directly without touching the LLM.
     """
-    res = await run_in_threadpool(tool_convert_document, attachment_id, target_format, u.id, db)
+    att = get_attachment(attachment_id, u.id)
+    res = await _convert_attachment_with_optional_translation(
+        att, target_format, u.id, db, target_language=target_language
+    )
     artifact = res["artifact"]
     approximate = res.get("approximate", False)
 
-    if conversation_id:
-        # The chat UI sends its ChatSession id; save the result there so it survives a reload.
-        session = _get_owned_session(conversation_id, db, u.id)
-        note_text = "\n*Note: Layout is approximate - review the result.*" if approximate else ""
-        reply_text = f"Your {target_format.upper()} conversion of **{artifact['filename']}** is ready!{note_text}\n\n[DOWNLOAD_CARD:{json.dumps(artifact)}]"
-        db.add(ChatMessage(session_id=session.id, role="assistant", content=reply_text))
-        session.updated_at = datetime.utcnow()
-        db.commit()
+    note_text = "\n*Note: Layout is approximate - review the result.*" if approximate else ""
+    reply_text = f"Your {target_format.upper()} conversion of **{artifact['filename']}** is ready!{note_text}\n\n[DOWNLOAD_CARD:{json.dumps(artifact)}]"
+
+    target_id = session_id or conversation_id
+    sess = db.query(ChatSession).filter_by(id=target_id, user_id=u.id).first() if target_id else None
+    conv = db.query(AssistantConversation).filter_by(id=target_id, owner_id=u.id).first() if (target_id and not sess) else None
+
+    if not sess:
+        title_text = (conv.title if conv else f"Convert {artifact['filename']}"[:40]) or "Document conversion"
+        sess = ChatSession(user_id=u.id, title=title_text)
+        db.add(sess)
+        db.flush()
+
+    db.add(ChatMessage(session_id=sess.id, role="assistant", content=reply_text, document_id=artifact.get("document_id"), attachment_name=artifact.get("filename")))
+    sess.updated_at = datetime.utcnow()
+
+    if conv:
+        db.add(AssistantMessage(conversation_id=conv.id, role="assistant", content=reply_text))
+        conv.updated_at = datetime.utcnow()
+
+    db.commit()
 
     record_activity(
         u.id,
@@ -643,6 +760,9 @@ async def convert_attachment_direct(
         "approximate": approximate,
         "artifact": artifact,
         "message": res["message"],
+        "session_id": sess.id,
+        "conversation_id": conv.id if conv else sess.id,
+        "title": sess.title,
     }
 
 
@@ -720,17 +840,34 @@ async def send_chat_message(
     fastpath = detect_fastpath_intent(question_text) if not payload.regenerate else None
     is_conversion_action = payload.action == "convert" or (fastpath and fastpath[0] == "convert")
 
+    if is_conversion_action and not attachments:
+        tgt_fmt = (payload.target_format or (fastpath[1] if fastpath else "pdf") or "pdf").upper()
+        missing_msg = f"Please attach a file or choose one from your workspace documents before converting to {tgt_fmt}."
+        if payload.stream:
+            async def stream_missing_att():
+                yield f"data: {json.dumps({'error': missing_msg, 'code': 400})}\n\n"
+            return StreamingResponse(stream_missing_att(), media_type="text/event-stream")
+        raise HTTPException(400, missing_msg)
+
     if is_conversion_action and attachments:
         tgt_fmt = payload.target_format or (fastpath[1] if fastpath else "pdf") or "pdf"
+        req_lang = payload.target_language or detect_conversion_language(payload.text)
         target_att = attachments[0]
         try:
-            res = await run_in_threadpool(tool_convert_document, target_att["id"], tgt_fmt, u.id, db)
+            res = await _convert_attachment_with_optional_translation(
+                target_att,
+                tgt_fmt,
+                u.id,
+                db,
+                target_language=req_lang,
+                source_language=payload.language,
+            )
             artifact = res["artifact"]
             approximate = res.get("approximate", False)
             note_text = "\n*Note: Layout is approximate - review the result.*" if approximate else ""
             reply_text = f"I've converted **{target_att['filename']}** to **{tgt_fmt.upper()}** for you!{note_text}\n\n[DOWNLOAD_CARD:{json.dumps(artifact)}]"
 
-            db.add(ChatMessage(session_id=sess_id, role="assistant", content=reply_text, language=payload.language))
+            db.add(ChatMessage(session_id=sess_id, role="assistant", content=reply_text, language=payload.language, document_id=artifact.get("document_id"), attachment_name=artifact.get("filename")))
             db.add(AssistantMessage(conversation_id=conv_id, role="assistant", content=reply_text))
             session.updated_at = datetime.utcnow()
             conv.updated_at = datetime.utcnow()
@@ -759,12 +896,21 @@ async def send_chat_message(
                 "title": conv_title,
             }
         except HTTPException as e:
-            err_msg = f"Conversion error: {e.detail}"
+            detail_msg = e.detail.get("message") if isinstance(e.detail, dict) else str(e.detail)
+            err_msg = f"Conversion error: {detail_msg}"
             if payload.stream:
                 async def stream_err():
                     yield f"data: {json.dumps({'error': err_msg, 'code': e.status_code})}\n\n"
                 return StreamingResponse(stream_err(), media_type="text/event-stream")
             raise
+        except Exception as e:
+            logger.exception("Unexpected error during fastpath conversion")
+            err_msg = f"Conversion error: {e}"
+            if payload.stream:
+                async def stream_unexp_err():
+                    yield f"data: {json.dumps({'error': err_msg, 'code': 500})}\n\n"
+                return StreamingResponse(stream_unexp_err(), media_type="text/event-stream")
+            raise HTTPException(500, err_msg) from e
 
     # 4. Local model pipeline (RAG + multilingual), streamed.
     cfg = get_llm_config()

@@ -228,7 +228,7 @@ CHATBOT_TOOL_SCHEMAS = [
                     },
                     "target_format": {
                         "type": "string",
-                        "enum": ["pdf", "docx", "txt"],
+                        "enum": ["pdf", "docx", "txt", "pptx", "xlsx", "png", "jpg", "webp"],
                     },
                 },
                 "required": ["attachment_id", "target_format"],
@@ -323,6 +323,7 @@ def tool_convert_document(
     target_format: str,
     owner_id: int,
     db: Session,
+    source_language: str | None = None,
 ) -> dict[str, Any]:
 
     try:
@@ -342,7 +343,7 @@ def tool_convert_document(
     )
 
     tgt = target_format.lower().strip()
-    if tgt == "text":
+    if tgt in {"text", "plain"}:
         tgt = "txt"
     elif tgt in {"word", "doc"}:
         tgt = "docx"
@@ -350,10 +351,14 @@ def tool_convert_document(
         tgt = "xlsx"
     elif tgt in {"powerpoint", "ppt", "slides"}:
         tgt = "pptx"
+    elif tgt in {"image", "images", "zip"}:
+        tgt = "png"
+    elif tgt == "jpeg":
+        tgt = "jpg"
 
     try:
         res = run_chatbot_conversion(
-            content, src_filename, tgt
+            content, src_filename, tgt, source_language=source_language
         )
         out_bytes, media_type, out_filename = res
         approximate = getattr(res, "approximate", False)
@@ -563,10 +568,12 @@ def detect_fastpath_intent(
     msg = message.lower().strip()
 
     # 1. Conversion intents
+    src_obj = r"(?:\s+(?:this|the|my))?(?:\s+(?:document|file|image|photo|pic|picture|pdf|docx?|word|txt|text|md|pptx?|xlsx?|excel|png|jpe?g|webp|it))?"
+    lang_opt = r"(?:\s+(?:english|tamil|hindi|malayalam|telugu|kannada|japanese|german|sanskrit|bengali|french|spanish|tanglish))?"
+    fmt_group = r"(pdf|docx|txt|text|doc|word|pptx|ppt|xlsx|excel|sheets|spreadsheet|powerpoint|slides|png|jpg|jpeg|webp|images?|zip)"
     conv_match = re.search(
-        r"(?:convert|change|transform|export|save)"
-        r"(?:\s+this)?(?:\s+document|\s+file|\s+it)?"
-        r"\s+(?:in\s+to|into|to|as)\s+(pdf|docx|txt|text|doc|pptx|ppt|xlsx|excel|sheets|spreadsheet|powerpoint|slides)",
+        rf"(?:convert|change|transform|export|save){src_obj}"
+        rf"\s+(?:in\s+to|into|to|as){lang_opt}\s+{fmt_group}\b",
         msg,
     )
 
@@ -580,13 +587,17 @@ def detect_fastpath_intent(
             return "xlsx"
         if f in {"powerpoint", "ppt", "slides"}:
             return "pptx"
+        if f in {"image", "images", "zip"}:
+            return "png"
+        if f == "jpeg":
+            return "jpg"
         return f
 
     if conv_match:
         return ("convert", _normalize_format(conv_match.group(1)))
 
     match = re.search(
-        r"\bconvert\s+(?:to\s+)?(pdf|docx|txt|pptx|xlsx|excel|word|powerpoint|ppt|sheets|slides)\b",
+        rf"\bconvert\s+(?:to\s+)?{fmt_group}\b",
         msg,
     )
 
@@ -595,7 +606,7 @@ def detect_fastpath_intent(
 
     match = re.search(
         r"\b(?:make|give)(?:\s+me)?\s+(?:this\s+)?"
-        r"(?:a\s+)?(pdf|docx|txt|pptx|xlsx|excel|word|powerpoint|ppt|sheets|slides)\b",
+        rf"(?:a\s+)?{fmt_group}\b",
         msg,
     )
 

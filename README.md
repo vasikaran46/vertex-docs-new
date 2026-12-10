@@ -22,7 +22,11 @@ Model status is shown in the assistant header and at `http://127.0.0.1:8000/api/
 - Document Q&A (RAG): PDF, scanned PDF, DOCX, TXT/MD, CSV, PPTX, XLSX, PNG/JPG → text + OCR → page-aware chunks → BGE-M3 → retrieval → Qwen answer with **[n] citations** (file + page/slide/sheet). Questions the documents do not answer are refused instead of guessed. Multiple documents per chat, duplicate detection, re-index and remove.
 - Tables: spreadsheet rows/columns and PDF/DOCX/PPTX tables are kept; totals, averages, max/min and per-group sums are computed from the real data.
 - 12 languages + Tanglish with auto-detection; slash commands `/summarize`, `/translate <language>`, `/convert <format>`, `/clear`; file conversion (PDF, DOCX, TXT, PPTX, XLSX, PNG).
-- Persistent signup/login (local accounts, JWT), owner-scoped documents, PDF tools, templates, document history, themes and companion characters.
+- **Assistant window**: macOS-style window (drag, resize, minimize/maximize), history drawer on mobile, `/command` autocomplete and suggestion chips.
+- **Conversion from chat**: DOCX ↔ PDF, TXT → PDF, PPTX/XLSX and image conversions, with Indian-language fonts bundled for PDF output; results are saved in the chat history.
+- **Auth & admin**: persistent signup/login (local accounts, JWT, optional Supabase Auth), per-user isolation, admin dashboard (`/api/admin/stats`, `/api/admin/activity`), document history, sharing links and notifications.
+- **PDF toolkit & studio**: info, merge, split, rotate, organize/remove/extract pages, protect/unlock, compress, watermark, crop, page/Bates numbering, flatten, repair, compare, forms, signatures, annotations and metadata; 72-tool catalogue with availability labeled.
+- **Templates & themes**: six editable PDF templates (resume with photo, cover letter, business letter, meeting notes, proposal, invoice); Forest, Rose, Graphite, Cocoa, Amber and Ocean themes in light/dark; six companion characters.
 
 ## First-time setup (Windows, PowerShell)
 

@@ -60,6 +60,28 @@ if env_origins:
     )
 
 
+
+# Allow frontend development origins
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+    "http://localhost:5175",
+    "http://127.0.0.1:5175",
+    "https://vertex1-frontend.vercel.app",
+]
+
+# Include additional origins configured in .env
+env_origins = os.getenv("CORS_ORIGINS", "")
+
+if env_origins:
+    allowed_origins.extend(
+        origin.strip().rstrip("/")
+        for origin in env_origins.split(",")
+        if origin.strip()
+    )
+
 # Configure CORS
 app.add_middleware(
     CORSMiddleware,

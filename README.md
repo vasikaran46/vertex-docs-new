@@ -1,7 +1,8 @@
 # VERTEX DOCS
 
-React + TypeScript + Vite frontend; FastAPI backend. **All AI runs offline on your own computer**: no OpenAI,
-Anthropic, Gemini, Google Translate or other cloud API is used for chat, translation, embeddings, OCR or speech.
+React + TypeScript + Vite frontend; FastAPI backend. **Chat, RAG, embeddings, OCR and speech run offline on your
+own computer**: no OpenAI or Anthropic API is used. The Language Bridge can optionally translate through Gemini
+and MyMemory, then falls back to the local engines (see below).
 
 ## Local AI stack
 
@@ -9,13 +10,30 @@ Anthropic, Gemini, Google Translate or other cloud API is used for chat, transla
 |---|---|---|---|
 | Chat + answers | Qwen 2.5 3B (`qwen2.5:3b`) | Ollama | Assistant chat, RAG answers, summaries |
 | Embeddings | BGE-M3 (`bge-m3`) | Ollama | Multilingual document search (e.g. Tamil question on an English PDF) |
-| Translation | IndicTrans2 en→Indic 200M | WSL (Linux) service on port 7861 | Tamil, Hindi, Telugu, Malayalam, Kannada, Bengali, Marathi, Gujarati, Punjabi, Odia, Assamese answers; Tanglish (IndicTrans2 Tamil + transliteration) |
+| Language Bridge | Gemini API (up to 3 keys, key 1 → 2 → 3) | Internet | Primary translator; falls back to MyMemory when enabled, then the engines below |
+| Translation | IndicTrans2 en↔Indic 200M | WSL (Linux) service on port 7861 | Tamil, Hindi, Telugu, Malayalam, Kannada, Bengali, Marathi, Gujarati, Punjabi, Odia, Assamese answers; Tanglish (IndicTrans2 Tamil + transliteration) |
 | OCR | Tesseract | Windows | Scanned PDFs and images |
 | Voice input (optional) | faster-whisper `small` | backend | Microphone button |
 
 Indian-language → English uses the local Qwen model (no IndicTrans2 indic→en checkpoint is installed). If IndicTrans2
 is not running, the chat still works and Qwen answers in the chosen language directly, with a visible warning.
 Model status is shown in the assistant header and at `http://127.0.0.1:8000/api/models/health?deep=true`.
+
+### Language Bridge: Gemini (3-key fallback)
+
+The Language Bridge tries Gemini first when it is enabled. Add up to three API keys to `backend/.env`:
+
+```ini
+GEMINI_ENABLED=true
+GEMINI_API_KEYS=key-one,key-two,key-three
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+Every request uses key 1, then key 2, then key 3 when a key hits its quota, is revoked or is rate-limited. If all
+keys fail, the Language Bridge automatically continues with the local engines (IndicTrans2 when running, otherwise
+Qwen). Set `GEMINI_ENABLED=false` to keep translation fully local. MyMemory is still available as an optional
+second cloud provider (`MYMEMORY_ENABLED=true`, disabled by default). `GET /api/translation/diagnostics` shows the
+provider order and how many keys are configured (never the keys themselves).
 
 ## Features
 - Vertex Assistant: streaming chat with stop, copy, regenerate and listen; persistent chat history (new / rename / delete) stored in SQLite.

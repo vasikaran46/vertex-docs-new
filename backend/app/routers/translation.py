@@ -4,6 +4,7 @@ import time
 from fastapi import APIRouter, Depends
 
 from ..security import current_user
+from .. import gemini, mymemory
 from ..translation_engine import FLORES_CODES, probe_providers, provider_order
 from ..translation_quality import PROBE_SOURCE_FOR_ENGLISH, PROBE_TEXT, verify_probe
 from .ai import LANGUAGE_NAMES, ai_completion
@@ -28,7 +29,8 @@ async def _local_engines() -> dict:
         qwen = local_llm.model_installed(local_llm.chat_model(), await local_llm.list_models())
     except Exception:  # noqa: BLE001
         qwen = False
-    return {"indictrans2": it2, "qwen": bool(qwen), "model": local_llm.chat_model()}
+    return {"gemini": gemini.status(), "mymemory": mymemory.status(), "indictrans2": it2,
+            "qwen": bool(qwen), "model": local_llm.chat_model()}
 
 
 async def _probe(code: str) -> dict:
@@ -54,15 +56,25 @@ async def languages(probe: bool = False, u=Depends(current_user)):
     state = await _local_engines()
     it2 = state["indictrans2"]
     it2_up = bool(it2.get("en_to_indic") or it2.get("available"))
+    gm = state.get("gemini", {})
+    gm_up = bool(gm.get("available"))
+    mm = state.get("mymemory", {})
+    mm_up = bool(mm.get("available"))
     codes = [*INITIAL_LANGUAGES, *[c for c in FLORES_CODES if c not in INITIAL_LANGUAGES and c in LANGUAGE_NAMES], "tanglish"]
     items = []
     for code in codes:
         name = LANGUAGE_NAMES.get(code, code)
         indic = code in FLORES_CODES and code != "en"
-        if code == "en":
+        if gm_up:
+            items.append({"code": code, "name": name, "status": "available",
+                          "detail": f"Translated with Gemini ({gm.get('model', 'gemini')}); key 1 -> 2 -> 3, then local Qwen."})
+        elif mm_up and mymemory.supports(code):
+            items.append({"code": code, "name": name, "status": "available",
+                          "detail": "Translated with MyMemory (3-key API fallback); unusable keys fall back to local Qwen."})
+        elif code == "en":
             ok = state["qwen"] or it2_up
             items.append({"code": code, "name": name, "status": "available" if ok else "unavailable",
-                          "detail": "Source language; Indian-language to English uses the local Qwen model." if ok
+                          "detail": "Source language; Indian-language to English uses MyMemory, then the local Qwen model." if ok
                           else "Start Ollama with the local Qwen model."})
         elif (indic or code == "tanglish") and it2_up:
             detail = "Translated locally with IndicTrans2." if indic else "IndicTrans2 Tamil + local transliteration."
@@ -74,7 +86,7 @@ async def languages(probe: bool = False, u=Depends(current_user)):
         else:
             items.append({"code": code, "name": name, "status": "unavailable",
                           "detail": "No local translation engine is running. Start Ollama and the IndicTrans2 service."})
-    engines = (["indictrans2"] if it2_up else []) + (["qwen (local)"] if state["qwen"] else [])
+    engines = (["gemini"] if gm_up else []) + (["mymemory"] if mm_up else []) + (["indictrans2"] if it2_up else []) + (["qwen (local)"] if state["qwen"] else [])
     if probe and state["qwen"]:
         unverified = [item for item in items if item["status"] == "unverified"]
         semaphore = asyncio.Semaphore(2)

@@ -1,13 +1,17 @@
-"""Offline translation engine (local models only).
+"""Translation engine.
 
-Vertex Docs never calls a cloud translation service. Translation is routed by
-``app.language_service``:
+The Language Bridge tries the providers in this order:
 
+* ``gemini`` - Google Gemini with up to three API keys (key 1 -> key 2 -> key 3);
+  enabled with ``GEMINI_ENABLED`` / ``GEMINI_API_KEYS``
+* ``mymemory`` - optional MyMemory provider with the same 3-key fallback
 * ``indictrans`` - local AI4Bharat IndicTrans2 service (WSL, backend/services/indictrans2_server.py)
-* ``bharat_tanglish`` - local Tanglish LoRA model in Ollama
-* ``llm`` - local Qwen 2.5 via Ollama (used only for directions IndicTrans2 does not cover)
+* ``bharat_tanglish`` - local Tanglish model in Ollama
+* ``llm`` - local Qwen 2.5 via Ollama (the fallback when the cloud providers and IndicTrans2 cannot translate)
 
-The former Google / unofficial Google providers were removed because they require internet.
+When Gemini fails (quota, invalid key, blocked answer) the next key is tried, then
+MyMemory when enabled, then the local engines, so the answer is still produced by
+Qwen / IndicTrans2 instead of being lost.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from . import language_service
+from . import gemini, language_service, mymemory
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +54,19 @@ def setting(name: str, default: str = "") -> str:
 
 
 def provider_order() -> list[str]:
-    return ["indictrans", "bharat_tanglish", "llm"]
+    order = ["gemini"] if gemini.enabled() else []
+    if mymemory.enabled():
+        order.append("mymemory")
+    return order + ["indictrans", "bharat_tanglish", "llm"]
 
 
 def configured_providers() -> list[str]:
-    return ["indictrans"]
+    providers: list[str] = []
+    if gemini.is_available():
+        providers.append("gemini")
+    if mymemory.is_available():
+        providers.append("mymemory")
+    return providers + ["indictrans"]
 
 
 # --------------------------------------------------------------------------- tanglish
@@ -105,30 +117,81 @@ async def translate_with_providers(text: str, source: str, target: str) -> Engin
     src = detected or source
     if src == "ta" and target == "tanglish":
         return EngineResult(translation=tamil_to_latin(text), provider="transliteration", detected_source=detected)
+
+    # Language Bridge: Gemini keys first (key 1 -> 2 -> 3), then optional MyMemory,
+    # then the local engines (IndicTrans2 / Qwen fallback).
+    cloud_warnings: list[str] = []
+    if gemini.is_available() and src != target:
+        try:
+            translated = await gemini.translate(text, src, target)
+            return EngineResult(translation=translated, provider="gemini", detected_source=detected)
+        except gemini.GeminiUnavailable as error:
+            cloud_warnings.append(f"Gemini failed ({error}); used the next provider.")
+            logger.warning(cloud_warnings[-1])
+
+    if mymemory.is_available() and src != target:
+        try:
+            translated = await mymemory.translate(text, src, target)
+            return EngineResult(translation=translated, provider="mymemory", warnings=cloud_warnings,
+                                detected_source=detected)
+        except mymemory.MyMemoryUnavailable as error:
+            cloud_warnings.append(f"MyMemory failed ({error}); used the local engine (Qwen/IndicTrans2).")
+            logger.warning(cloud_warnings[-1])
+
     try:
         result = await language_service.translate(text, src, target)
     except language_service.TranslationUnavailable as error:
         raise ProviderFailed(str(error)) from error
     except Exception as error:  # LocalModelError etc.
         raise ProviderFailed(f"Local translation failed: {error}") from error
-    warnings = list(result.warnings)
+    warnings = cloud_warnings + list(result.warnings)
     if result.engine == "none" and src == target:
         warnings.append("Source and target language are the same.")
     return EngineResult(translation=result.text, provider=result.engine, warnings=warnings, detected_source=detected)
 
 
 SUPPORTED_PAIRS_NOTE = {
+    "gemini": "Cloud translation with up to three Gemini API keys (key 1 -> key 2 -> key 3). Failures fall back to MyMemory/local Qwen.",
+    "mymemory": "Cloud translation with up to three MyMemory API keys (3-key fallback). Unsupported pairs use the local engines.",
     "indictrans": "English -> Tamil, Hindi, Telugu, Malayalam, Kannada, Bengali, Marathi, Gujarati, Punjabi, Odia, Assamese (local IndicTrans2).",
-    "bharat_tanglish": "Tanglish output (local Tanglish LoRA model in Ollama).",
+    "bharat_tanglish": "Tanglish output (local Tanglish model in Ollama).",
     "llm": "Indic -> English and other directions IndicTrans2 does not cover (local Qwen 2.5).",
 }
 
 
 async def probe_providers(sample: str = "Hello, how are you?", target: str = "hi") -> list[dict]:
-    """Really call each local translation engine once and report whether it works."""
+    """Really call each translation engine once and report whether it works."""
     from . import local_llm
 
     report: list[dict] = []
+    gm_status = gemini.status()
+    gm_entry = {"provider": "gemini", "configured": bool(gm_status["available"]),
+                "working": None, "keys_configured": gm_status["keys_configured"],
+                "model": gm_status["model"],
+                "detail": ("Enabled; probing the first working API key." if gm_status["available"]
+                           else "Disabled. Set GEMINI_ENABLED=true and add GEMINI_API_KEYS."),
+                "supports": SUPPORTED_PAIRS_NOTE["gemini"]}
+    if gm_status["available"]:
+        probe = await gemini.probe(sample, target)
+        gm_entry["working"] = bool(probe.get("working"))
+        gm_entry["detail"] = probe.get("detail", "")
+        gm_entry["sample"] = probe.get("sample", "")
+    report.append(gm_entry)
+
+    mm_status = mymemory.status()
+    mm_entry = {"provider": "mymemory", "configured": bool(mm_status["available"]),
+                "working": None, "keys_configured": mm_status["keys_configured"],
+                "anonymous": mm_status["anonymous"],
+                "detail": ("Enabled; probing the first working API key." if mm_status["available"]
+                           else "Disabled. Set MYMEMORY_ENABLED=true and add MYMEMORY_API_KEYS."),
+                "supports": SUPPORTED_PAIRS_NOTE["mymemory"]}
+    if mm_status["available"]:
+        probe = await mymemory.probe(sample, target)
+        mm_entry["working"] = bool(probe.get("working"))
+        mm_entry["detail"] = probe.get("detail", "")
+        mm_entry["sample"] = probe.get("sample", "")
+    report.append(mm_entry)
+
     health = await language_service.indictrans_health()
     entry = {"provider": "indictrans", "configured": bool(health.get("available")), "working": False,
              "detail": health.get("error", ""), "sample": "", "supports": SUPPORTED_PAIRS_NOTE["indictrans"]}

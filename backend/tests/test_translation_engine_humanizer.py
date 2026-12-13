@@ -8,7 +8,7 @@ from unittest import mock
 import httpx
 
 from tests.support import ApiTestCase  # noqa: F401  (sets env + sqlite before app import)
-from app import language_service, translation_engine as engine
+from app import gemini, language_service, mymemory, translation_engine as engine
 from app.humanizer import clean_model_output, humanize_local, looks_non_english
 from app.doc_retrieval import extractive_answer, relevant_context
 
@@ -252,9 +252,113 @@ class LocalTranslationRoutingTests(unittest.TestCase):
         with self.assertRaises(language_service.TranslationUnavailable):
             asyncio.run(language_service.translate("Hello", "en", "ta"))
 
-    def test_provider_order_is_local_only(self):
+    def test_provider_order_without_mymemory_is_local_only(self):
         self.assertEqual(engine.provider_order(), ["indictrans", "bharat_tanglish", "llm"])
         self.assertEqual(engine.GOOGLE_CODES, {})
+
+
+class MyMemoryFallbackTests(unittest.TestCase):
+    """The Language Bridge tries MyMemory keys 1 -> 2 -> 3 before local Qwen/IndicTrans2."""
+
+    def test_three_keys_rotate_until_one_works(self):
+        calls = []
+
+        async def fake_call(text, src, tgt, key):
+            calls.append(key)
+            if key != "key3":
+                raise mymemory._KeyFailure("quota finished")
+            return "नमस्ते"
+
+        with mock.patch.dict(os.environ, {"MYMEMORY_ENABLED": "true", "MYMEMORY_API_KEYS": "key1,key2,key3"}), \
+             mock.patch.object(mymemory, "_call", fake_call):
+            out = asyncio.run(mymemory.translate("Hello", "en", "hi"))
+        self.assertEqual(out, "नमस्ते")
+        self.assertEqual(calls, ["key1", "key2", "key3"])
+
+    def test_all_keys_failing_raises_for_local_fallback(self):
+        async def fake_call(text, src, tgt, key):
+            raise mymemory._KeyFailure("quota finished")
+
+        with mock.patch.dict(os.environ, {"MYMEMORY_ENABLED": "true", "MYMEMORY_API_KEYS": "k1,k2,k3"}), \
+             mock.patch.object(mymemory, "_call", fake_call):
+            with self.assertRaises(mymemory.MyMemoryUnavailable):
+                asyncio.run(mymemory.translate("Hello", "en", "hi"))
+
+    def test_provider_order_puts_mymemory_first_when_enabled(self):
+        with mock.patch.dict(os.environ, {"MYMEMORY_ENABLED": "true", "MYMEMORY_API_KEYS": "k1"}):
+            self.assertEqual(engine.provider_order()[0], "mymemory")
+
+    def test_translate_with_providers_falls_back_to_local_engine(self):
+        class FakeResult:
+            text = "வணக்கம்"
+            engine = "indictrans2"
+            warnings = []
+
+        async def fake_mymemory(text, src, tgt):
+            raise mymemory.MyMemoryUnavailable("all MyMemory API keys failed")
+
+        async def fake_local(text, src, tgt):
+            return FakeResult()
+
+        with mock.patch.object(mymemory, "is_available", lambda: True), \
+             mock.patch.object(mymemory, "translate", fake_mymemory), \
+             mock.patch.object(language_service, "translate", fake_local):
+            result = asyncio.run(engine.translate_with_providers("Hello", "en", "ta"))
+        self.assertEqual(result.provider, "indictrans2")
+        self.assertEqual(result.translation, "வணக்கம்")
+        self.assertTrue(any("MyMemory" in warning for warning in result.warnings))
+
+
+class GeminiFallbackTests(unittest.TestCase):
+    """The Language Bridge tries Gemini keys 1 -> 2 -> 3 before local Qwen/IndicTrans2."""
+
+    def test_three_keys_rotate_until_one_works(self):
+        calls = []
+
+        async def fake_call(text, system, key):
+            calls.append(key)
+            if key != "key3":
+                raise gemini._KeyFailure("quota exhausted")
+            return "नमस्ते"
+
+        with mock.patch.dict(os.environ, {"GEMINI_ENABLED": "true", "GEMINI_API_KEYS": "key1,key2,key3"}), \
+             mock.patch.object(gemini, "_call", fake_call):
+            out = asyncio.run(gemini.translate("Hello", "en", "hi"))
+        self.assertEqual(out, "नमस्ते")
+        self.assertEqual(calls, ["key1", "key2", "key3"])
+
+    def test_all_keys_failing_raises_for_local_fallback(self):
+        async def fake_call(text, system, key):
+            raise gemini._KeyFailure("quota exhausted")
+
+        with mock.patch.dict(os.environ, {"GEMINI_ENABLED": "true", "GEMINI_API_KEYS": "k1,k2,k3"}), \
+             mock.patch.object(gemini, "_call", fake_call):
+            with self.assertRaises(gemini.GeminiUnavailable):
+                asyncio.run(gemini.translate("Hello", "en", "hi"))
+
+    def test_provider_order_puts_gemini_first_when_enabled(self):
+        with mock.patch.dict(os.environ, {"GEMINI_ENABLED": "true", "GEMINI_API_KEYS": "k1"}):
+            self.assertEqual(engine.provider_order()[0], "gemini")
+
+    def test_translate_with_providers_falls_back_to_local_engine(self):
+        class FakeResult:
+            text = "வணக்கம்"
+            engine = "indictrans2"
+            warnings = []
+
+        async def fake_gemini(text, src, tgt):
+            raise gemini.GeminiUnavailable("all Gemini API keys failed")
+
+        async def fake_local(text, src, tgt):
+            return FakeResult()
+
+        with mock.patch.object(gemini, "is_available", lambda: True), \
+             mock.patch.object(gemini, "translate", fake_gemini), \
+             mock.patch.object(language_service, "translate", fake_local):
+            result = asyncio.run(engine.translate_with_providers("Hello", "en", "ta"))
+        self.assertEqual(result.provider, "indictrans2")
+        self.assertEqual(result.translation, "வணக்கம்")
+        self.assertTrue(any("Gemini" in warning for warning in result.warnings))
 
 
 class LocalEndpointTests(ApiTestCase):

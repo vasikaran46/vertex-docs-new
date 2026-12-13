@@ -18,7 +18,8 @@ The floating Vertex Assistant persists all chat conversations in SQLite/PostgreS
 - PDF page numbering, watermark, crop, form-field filling, typed/image signatures, text comparison, repair, alternate/mix, split by bookmarks/half/size/text, flatten, Bates numbering, bookmarks, metadata editing, image extraction, flip, grayscale, header/footer, N-up, rename, resize, annotation removal, and deskew.
 - PDF Studio page editing, reading, and annotation, plus AI question generation through the configured backend LLM provider.
 - Authenticated AI summary and document-grounded chat for saved PDF, DOCX, TXT, and Markdown files.
-- Text and file translation into 12 supported languages plus Tanglish when `LLM_API_KEY` is configured.
+- Text and file translation into 12 supported languages plus Tanglish. The Language Bridge tries up to three
+  Gemini API keys (key 1 → 2 → 3) when `GEMINI_ENABLED=true`, then optional MyMemory, then local IndicTrans2 / Qwen.
 - Browser speech recognition and speech playback controls for chat responses; available language voices depend on browser/OS support.
 - Six editable PDF templates with live form preview, modern/classic/compact layouts, six accent palettes, and optional resume photo.
 - Searchable and filterable document history with per-file download, delete, and "Use with AI" actions.

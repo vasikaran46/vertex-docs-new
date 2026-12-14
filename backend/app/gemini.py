@@ -44,10 +44,27 @@ def _setting(name: str, default: str = "") -> str:
 
 
 def api_keys() -> list[str]:
-    """Return up to three keys: GEMINI_API_KEYS plus the numbered variants."""
-    raw = _setting("GEMINI_API_KEYS", "")
-    keys = [item for item in re.split(r"[\s,;]+", raw) if item]
-    for name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3"):
+    """Return up to three keys (backward compatible with existing Gemini names).
+
+    Supported names (in priority order):
+    - LANGUAGE_BRIDGE_API_KEYS / GEMINI_API_KEYS (comma-separated)
+    - LANGUAGE_BRIDGE_API_KEY_1/2/3
+    - GEMINI_API_KEY / GEMINI_API_KEY_2 / GEMINI_API_KEY_3
+    """
+    keys: list[str] = []
+    for name in ("LANGUAGE_BRIDGE_API_KEYS", "GEMINI_API_KEYS"):
+        raw = _setting(name, "")
+        for item in re.split(r"[\s,;]+", raw):
+            if item and item not in keys:
+                keys.append(item)
+    for name in (
+        "LANGUAGE_BRIDGE_API_KEY_1",
+        "LANGUAGE_BRIDGE_API_KEY_2",
+        "LANGUAGE_BRIDGE_API_KEY_3",
+        "GEMINI_API_KEY",
+        "GEMINI_API_KEY_2",
+        "GEMINI_API_KEY_3",
+    ):
         value = _setting(name, "").strip()
         if value and value not in keys:
             keys.append(value)

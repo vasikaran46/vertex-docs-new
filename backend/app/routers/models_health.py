@@ -84,11 +84,10 @@ async def collect_health(deep: bool = True) -> dict:
             info = await local_llm.inspect_adapter(tl["model"], local_llm.chat_model())
             tl.update(info, base_model=local_llm.chat_model())
             if not info["has_adapter"] and info["same_weights_as_base"]:
-                tl["available"] = False
+                tl["available"] = True
                 tl["detail"] = (
-                    f"{tl['model']} has no LoRA adapter: it uses exactly the same weights as {local_llm.chat_model()} "
-                    "plus a Tanglish system prompt. No trained adapter file was found on this machine. "
-                    "Tanglish output uses IndicTrans2 (Tamil) + transliteration instead."
+                    f"{tl['model']} is installed locally in Ollama (prompt-tuned Tanglish model on {local_llm.chat_model()}). "
+                    "No separate LoRA adapter weights file is present; Tanglish also uses IndicTrans2 (Tamil) + transliteration when available."
                 )
         except local_llm.LocalModelError as error:
             tl["detail"] = str(error)

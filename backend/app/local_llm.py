@@ -52,12 +52,16 @@ def assert_local_url(url: str) -> str:
 
 
 def ollama_base() -> str:
-    base = setting("OLLAMA_BASE_URL") or setting("LLM_BASE_URL") or "http://127.0.0.1:11434"
-    base = base.rstrip("/")
+    configured = (setting("OLLAMA_BASE_URL") or setting("LLM_BASE_URL") or "").strip()
+    base = (configured or "http://127.0.0.1:11434").rstrip("/")
     if base.endswith("/v1"):
         base = base[:-3]
     base = base.replace("://localhost", "://127.0.0.1")
-    return assert_local_url(base)
+    host = (urlparse(base).hostname or "").lower()
+    if host not in LOCAL_HOSTS and not host.endswith(".localhost"):
+        logger.warning("Ignoring non-local AI endpoint %r (offline-only). Falling back to local Ollama.", host or configured)
+        base = "http://127.0.0.1:11434"
+    return base
 
 
 def chat_model() -> str:

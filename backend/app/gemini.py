@@ -3,11 +3,12 @@
 The Language Bridge tries Gemini first when it is enabled. Every request walks
 the configured keys in order (key 1 -> key 2 -> key 3); a key that is out of
 quota, revoked or rate-limited is skipped. When all keys fail the caller uses
-the local Qwen / IndicTrans2 chain, so the translation is never lost.
+the configured local Ollama model (qwen2.5:3b), so the translation is not lost.
 
-Keys are read from ``GEMINI_API_KEYS`` (comma separated) or the numbered
-``GEMINI_API_KEY`` / ``GEMINI_API_KEY_2`` / ``GEMINI_API_KEY_3`` variables and
-are never returned by the diagnostics endpoint.
+Preferred key variables are ``LANGUAGE_BRIDGE_API_KEY_1`` / ``_2`` / ``_3``.
+Legacy ``GEMINI_API_KEYS`` (comma separated) and numbered ``GEMINI_API_KEY``
+variables remain supported for backward compatibility. Key values are never
+returned by the diagnostics endpoint or written to logs.
 """
 
 from __future__ import annotations
@@ -44,27 +45,26 @@ def _setting(name: str, default: str = "") -> str:
 
 
 def api_keys() -> list[str]:
-    """Return up to three keys (backward compatible with existing Gemini names).
+    """Return up to three keys in the required rotation order.
 
-    Supported names (in priority order):
-    - LANGUAGE_BRIDGE_API_KEYS / GEMINI_API_KEYS (comma-separated)
-    - LANGUAGE_BRIDGE_API_KEY_1/2/3
-    - GEMINI_API_KEY / GEMINI_API_KEY_2 / GEMINI_API_KEY_3
+    Priority: LANGUAGE_BRIDGE_API_KEY_1 -> _2 -> _3, then the comma-separated
+    list variables, then the legacy numbered Gemini names.
     """
     keys: list[str] = []
+    for name in (
+        "LANGUAGE_BRIDGE_API_KEY_1",
+        "LANGUAGE_BRIDGE_API_KEY_2",
+        "LANGUAGE_BRIDGE_API_KEY_3",
+    ):
+        value = _setting(name, "").strip()
+        if value and value not in keys:
+            keys.append(value)
     for name in ("LANGUAGE_BRIDGE_API_KEYS", "GEMINI_API_KEYS"):
         raw = _setting(name, "")
         for item in re.split(r"[\s,;]+", raw):
             if item and item not in keys:
                 keys.append(item)
-    for name in (
-        "LANGUAGE_BRIDGE_API_KEY_1",
-        "LANGUAGE_BRIDGE_API_KEY_2",
-        "LANGUAGE_BRIDGE_API_KEY_3",
-        "GEMINI_API_KEY",
-        "GEMINI_API_KEY_2",
-        "GEMINI_API_KEY_3",
-    ):
+    for name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3"):
         value = _setting(name, "").strip()
         if value and value not in keys:
             keys.append(value)
@@ -239,7 +239,7 @@ async def translate(text: str, src: str, tgt: str) -> str:
 async def probe(sample: str = "Good morning. Please send me the report by tomorrow.", target: str = "hi") -> dict:
     """One real translation used by the diagnostics endpoint (no secret returned)."""
     if not is_available():
-        return {"working": False, "detail": "Not configured. Add up to three keys to GEMINI_API_KEYS."}
+        return {"working": False, "detail": "Not configured. Add LANGUAGE_BRIDGE_API_KEY_1/2/3 (or legacy GEMINI_API_KEYS)."}
     try:
         out = await translate(sample, "en", target)
     except GeminiUnavailable as error:

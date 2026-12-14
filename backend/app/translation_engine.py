@@ -2,16 +2,17 @@
 
 The Language Bridge tries the providers in this order:
 
-* ``gemini`` - Google Gemini with up to three API keys (key 1 -> key 2 -> key 3);
-  enabled with ``GEMINI_ENABLED`` / ``GEMINI_API_KEYS``
-* ``mymemory`` - optional MyMemory provider with the same 3-key fallback
-* ``indictrans`` - local AI4Bharat IndicTrans2 service (WSL, backend/services/indictrans2_server.py)
-* ``bharat_tanglish`` - local Tanglish model in Ollama
-* ``llm`` - local Qwen 2.5 via Ollama (the fallback when the cloud providers and IndicTrans2 cannot translate)
+* ``gemini`` - Google Gemini with three API keys: LANGUAGE_BRIDGE_API_KEY_1 ->
+  _2 -> _3 (legacy GEMINI_* names still work); enabled with GEMINI_ENABLED.
+* ``llm`` - local Qwen 2.5 via Ollama at http://127.0.0.1:11434. This is the
+  fallback used only after all three API keys fail.
+* ``mymemory`` - optional provider used only when Gemini is not configured.
+* ``indictrans`` / ``bharat_tanglish`` - existing local engines used when
+  Gemini is not configured (unchanged local-only behavior).
 
-When Gemini fails (quota, invalid key, blocked answer) the next key is tried, then
-MyMemory when enabled, then the local engines, so the answer is still produced by
-Qwen / IndicTrans2 instead of being lost.
+The API always gets first priority. A retryable key failure rotates to the next
+key; when all keys fail the local model is used without changing the response
+format. Invalid/unsupported requests are not retried with every key.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from . import gemini, language_service, mymemory
+from . import gemini, language_service, local_llm, mymemory
 
 logger = logging.getLogger(__name__)
 
@@ -54,10 +55,11 @@ def setting(name: str, default: str = "") -> str:
 
 
 def provider_order() -> list[str]:
-    order = ["gemini"] if gemini.enabled() else []
-    if mymemory.enabled():
-        order.append("mymemory")
-    return order + ["indictrans", "bharat_tanglish", "llm"]
+    """Order shown in diagnostics, matching translate_with_providers()."""
+    if gemini.is_available():
+        return ["gemini", "llm"]
+    order = ["mymemory"] if mymemory.is_available() else []
+    return order + ["llm", "indictrans", "bharat_tanglish"]
 
 
 def configured_providers() -> list[str]:
@@ -106,48 +108,110 @@ def tamil_to_latin(text: str) -> str:
     return re.sub(r"\s+\n", "\n", "".join(out))
 
 
+# --------------------------------------------------------------------------- local fallback
+async def _translate_with_local_qwen(text: str, src: str, tgt: str) -> str:
+    """Translate with the configured local Ollama chat model after API keys fail."""
+    model = local_llm.chat_model()
+    try:
+        installed = await local_llm.list_models()
+    except local_llm.LocalModelError as error:
+        raise ProviderFailed(f"Local Ollama fallback unavailable: {error}") from error
+    if not local_llm.model_installed(model, installed):
+        raise ProviderFailed(
+            f"Local fallback model '{model}' is not installed in Ollama. Run: ollama pull {model}"
+        )
+    try:
+        output = await language_service._qwen_translate(text, src, tgt, model=model)
+    except Exception as error:  # noqa: BLE001 - report any local failure clearly
+        raise ProviderFailed(f"Local Ollama fallback failed: {error}") from error
+    output = (output or "").strip()
+    if not output:
+        raise ProviderFailed("Local Ollama fallback returned an empty translation.")
+    return output
+
+
 # --------------------------------------------------------------------------- public API
 async def translate_with_providers(text: str, source: str, target: str) -> EngineResult | None:
-    """Translate with local engines only. Raises ProviderFailed with a clear reason when they cannot."""
+    """Translate API-first (Gemini key 1 -> 2 -> 3), then local Ollama fallback.
+
+    Raises ProviderFailed with a clear reason when no provider can translate.
+    """
     if source != "auto" and source not in language_service.LANGUAGES:
         raise ProviderFailed(f"Language '{source}' is not supported offline.")
     if target not in language_service.LANGUAGES:
         raise ProviderFailed(f"Language '{target}' is not supported offline.")
     detected = language_service.detect_language(text) if source == "auto" else None
     src = detected or source
-    if src == "ta" and target == "tanglish":
-        return EngineResult(translation=tamil_to_latin(text), provider="transliteration", detected_source=detected)
+    if src == target:
+        return EngineResult(
+            translation=text,
+            provider="none",
+            warnings=["Source and target language are the same."],
+            detected_source=detected,
+        )
 
-    # Language Bridge: Gemini keys first (key 1 -> 2 -> 3), then optional MyMemory,
-    # then the local engines (IndicTrans2 / Qwen fallback).
-    cloud_warnings: list[str] = []
-    if gemini.is_available() and src != target:
+    warnings: list[str] = []
+    gemini_configured = gemini.is_available()
+
+    # Language Bridge priority: Gemini key 1 -> key 2 -> key 3 -> local Ollama.
+    if gemini_configured:
         try:
             translated = await gemini.translate(text, src, target)
             return EngineResult(translation=translated, provider="gemini", detected_source=detected)
         except gemini.GeminiUnavailable as error:
-            cloud_warnings.append(f"Gemini failed ({error}); used the next provider.")
-            logger.warning(cloud_warnings[-1])
-
-    if mymemory.is_available() and src != target:
+            message = f"Gemini failed ({error}); using the local model."
+            warnings.append(message)
+            logger.warning(message)
+        # All API keys failed: go straight to the local Ollama fallback. MyMemory is
+        # intentionally skipped here so the required priority order is preserved.
+    elif mymemory.is_available():
         try:
             translated = await mymemory.translate(text, src, target)
-            return EngineResult(translation=translated, provider="mymemory", warnings=cloud_warnings,
+            return EngineResult(translation=translated, provider="mymemory", warnings=warnings,
                                 detected_source=detected)
         except mymemory.MyMemoryUnavailable as error:
-            cloud_warnings.append(f"MyMemory failed ({error}); used the local engine (Qwen/IndicTrans2).")
-            logger.warning(cloud_warnings[-1])
+            message = f"MyMemory failed ({error}); using the local model."
+            warnings.append(message)
+            logger.warning(message)
 
+    # Fallback: verify Ollama and use the configured local model (qwen2.5:3b).
     try:
-        result = await language_service.translate(text, src, target)
-    except language_service.TranslationUnavailable as error:
-        raise ProviderFailed(str(error)) from error
-    except Exception as error:  # LocalModelError etc.
-        raise ProviderFailed(f"Local translation failed: {error}") from error
-    warnings = cloud_warnings + list(result.warnings)
-    if result.engine == "none" and src == target:
-        warnings.append("Source and target language are the same.")
-    return EngineResult(translation=result.text, provider=result.engine, warnings=warnings, detected_source=detected)
+        translated = await _translate_with_local_qwen(text, src, target)
+        return EngineResult(
+            translation=translated,
+            provider="qwen2.5 (local)",
+            warnings=warnings,
+            detected_source=detected,
+        )
+    except ProviderFailed as qwen_error:
+        warnings.append(str(qwen_error))
+        logger.warning(qwen_error)
+
+    # When no API was configured, preserve the existing local engine chain.
+    # With API keys configured, the required fallback is Ollama only: if Ollama
+    # is unavailable, return a clear error instead of silently trying another API.
+    if not gemini_configured:
+        if src == "ta" and target == "tanglish":
+            return EngineResult(
+                translation=tamil_to_latin(text),
+                provider="transliteration",
+                warnings=warnings,
+                detected_source=detected,
+            )
+        try:
+            result = await language_service.translate(text, src, target)
+        except language_service.TranslationUnavailable as error:
+            raise ProviderFailed("; ".join(warnings + [str(error)])) from error
+        except Exception as error:  # LocalModelError etc.
+            raise ProviderFailed("; ".join(warnings + [f"Local translation failed: {error}"])) from error
+        return EngineResult(
+            translation=result.text,
+            provider=result.engine,
+            warnings=warnings + list(result.warnings),
+            detected_source=detected,
+        )
+
+    raise ProviderFailed("; ".join(warnings))
 
 
 SUPPORTED_PAIRS_NOTE = {
@@ -169,7 +233,7 @@ async def probe_providers(sample: str = "Hello, how are you?", target: str = "hi
                 "working": None, "keys_configured": gm_status["keys_configured"],
                 "model": gm_status["model"],
                 "detail": ("Enabled; probing the first working API key." if gm_status["available"]
-                           else "Disabled. Set GEMINI_ENABLED=true and add GEMINI_API_KEYS."),
+                           else "Disabled. Set GEMINI_ENABLED=true and add LANGUAGE_BRIDGE_API_KEY_1/2/3."),
                 "supports": SUPPORTED_PAIRS_NOTE["gemini"]}
     if gm_status["available"]:
         probe = await gemini.probe(sample, target)
